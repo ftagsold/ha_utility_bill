@@ -1,0 +1,99 @@
+import { css } from "lit";
+
+// colors come from the theme of the Home Assistant instance
+export const style = css`
+  :host {
+    --card: var(--ha-card-background, var(--card-background-color, #fff));
+    --ink: var(--primary-text-color, #212121);
+    --muted: var(--secondary-text-color, #727272);
+    --line: var(--divider-color, #e0e0e0);
+    --accent: var(--primary-color, #d9480f);
+    --on: var(--ub-on-accent, #fff);
+    --tint: color-mix(in srgb, var(--accent) 16%, var(--card));
+    --soft: color-mix(in srgb, var(--ink) 7%, var(--card));
+    --ok: color-mix(in srgb, var(--success-color, #43a047) 70%, var(--ink));
+    --oktint: color-mix(in srgb, var(--success-color, #43a047) 16%, var(--card));
+    --bad: var(--error-color, #db4437);
+    --heat: var(--graph-color-1, var(--accent));
+    --cold: var(--graph-color-2, #228be6);
+    --past: color-mix(in srgb, var(--ink) 28%, var(--card));
+    --radius: var(--ha-card-border-radius, 20px);
+    display: block; min-height: 100vh; box-sizing: border-box; color: var(--ink);
+    background: var(--lovelace-background, var(--primary-background-color, #fafafa));
+    font: 400 15px/1.45 var(--ha-font-family-body, Roboto, sans-serif); font-variant-numeric: tabular-nums;
+    padding: calc(20px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+  }
+  * { box-sizing: border-box; }
+  h1 { font-size: 24px; line-height: 1.2; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
+  h2 { font-size: 16px; font-weight: 500; margin: 0; }
+  p { margin: 0; }
+  .wrap { width: 100%; max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  .wrap.tenant { max-width: 640px; }
+  .card { background: var(--card); border-radius: var(--radius); padding: 20px; box-shadow: var(--ha-card-box-shadow, 0 1px 3px rgba(0, 0, 0, 0.08)); display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .muted { color: var(--muted); }
+  .small { font-size: 13px; }
+  .bad { color: var(--bad); }
+  .num { font-weight: 500; white-space: nowrap; }
+  .big { font-size: 40px; line-height: 1.1; font-weight: 700; letter-spacing: -0.02em; color: var(--accent); white-space: nowrap; }
+  .mid { font-size: 26px; font-weight: 500; white-space: nowrap; }
+  .row { display: flex; align-items: center; gap: 12px; }
+  .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .end { justify-content: flex-end; flex-wrap: wrap; }
+  .center { align-items: center; text-align: center; padding: 32px 20px; }
+  .plain { border: 0 solid var(--line); background: none; text-align: left; cursor: pointer; width: 100%; }
+  .list { display: flex; flex-direction: column; }
+  .list > *, .list > .plain { padding: 14px 0; }
+  .list > * + * { border-top: 1px solid var(--line); }
+  .list > .plain + .plain, .list > * + .plain { border-top-width: 1px; }
+  .list > :first-child { padding-top: 0; }
+  .list > :last-child { padding-bottom: 0; }
+  .tabs { display: flex; gap: 4px; background: var(--card); border-radius: 16px; padding: 4px; box-shadow: var(--ha-card-box-shadow, 0 1px 3px rgba(0, 0, 0, 0.08)); overflow-x: auto; scrollbar-width: none; }
+  button { font: inherit; color: inherit; }
+  .tabs button { flex: 1; min-height: 44px; padding: 0 14px; border: 0; border-radius: 12px; background: none; color: var(--muted); font-weight: 500; font-size: 14px; white-space: nowrap; cursor: pointer; }
+  .tabs button[aria-selected="true"] { background: var(--tint); color: var(--accent); }
+  .btn { min-height: 48px; border: 0; border-radius: 14px; padding: 0 20px; font-weight: 500; background: var(--accent); color: var(--on); display: inline-flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; white-space: nowrap; }
+  .btn.quiet { background: var(--soft); color: var(--ink); }
+  .btn.sm { min-height: 44px; padding: 0 14px; font-size: 14px; }
+  .btn.lg { min-height: 56px; }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  :is(button, input, select, textarea, [tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .bar { height: 8px; border-radius: 4px; background: var(--soft); overflow: hidden; }
+  .bar > * { display: block; height: 100%; border-radius: 4px; background: var(--accent); transition: width 0.3s; }
+  .tag { font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 99px; background: var(--soft); color: var(--muted); white-space: nowrap; }
+  .tag.ok { background: var(--oktint); color: var(--ok); }
+  .tag.todo { background: var(--tint); color: var(--accent); }
+  .check { width: 64px; height: 64px; border-radius: 50%; background: var(--oktint); color: var(--ok); display: grid; place-items: center; }
+  .check .ic { width: 32px; height: 32px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .cold { background: var(--cold); }
+  .warm { background: var(--heat); }
+  .prev { background: var(--past); }
+  .field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); font-weight: 500; min-width: 0; }
+  .field :is(input, select, textarea) { min-height: 48px; width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 0 14px; background: var(--card); color: var(--ink); color-scheme: var(--ub-scheme, light); font: 500 16px/1.4 inherit; font-family: inherit; font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .field textarea { padding: 12px 14px; resize: vertical; }
+  .field input.value { font-size: 32px; font-weight: 700; min-height: 68px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); gap: 16px; align-items: start; }
+  .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 16px; }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+  .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
+  .pair { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+  .pair span { height: 9px; border-radius: 0 4px 4px 0; display: block; }
+  .cols { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; align-items: end; height: 110px; border-bottom: 1px solid var(--line); }
+  .cols > * { background: var(--heat); border-radius: 4px 4px 0 0; }
+  .colnames { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; text-align: center; font-size: 11px; color: var(--muted); }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th { text-align: left; font-size: 12px; font-weight: 500; color: var(--muted); padding: 0 12px 8px 0; white-space: nowrap; }
+  td { padding: 8px 12px 8px 0; border-top: 1px solid var(--line); }
+  .r { text-align: right; }
+  .ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  .photo { width: 100%; max-height: 60vh; object-fit: contain; border-radius: 16px; background: #1b1b1b; }
+  dialog { border: 0; border-radius: var(--radius); padding: 0; width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); background: var(--card); color: var(--ink); }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
+  dialog form { padding: 24px; display: flex; flex-direction: column; gap: 16px; }
+  @media (min-width: 768px) {
+    :host { padding: 32px 40px; }
+    .wrap { gap: 24px; }
+    .grid2, .wrap > .stack { gap: 24px; }
+  }
+`;

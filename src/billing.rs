@@ -1,0 +1,275 @@
+//! Collects everything for a bill and creates it.
+
+use crate::{
+    App,
+    calc::{self, BillInput, Correction, Energy, Figures, FixedCost, Party, Segment, Water, WaterMeter},
+    db,
+    error::{Error, Result, conflict, internal, invalid},
+    pdf::{self, Monthly, NewDownPayment},
+    storage,
+};
+use chrono::{Datelike, Days, Months, NaiveDate};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use sqlx::{PgConnection, types::Json};
+use uuid::Uuid;
+
+#[derive(Deserialize, Clone)]
+pub struct Request {
+    /// The period the landlord sees, so a second click cannot bill the next one.
+    pub period: i32,
+    pub down_payment: Decimal,
+    pub from: NaiveDate,
+}
+
+pub async fn energy(db: &mut PgConnection, period: &db::Period, source: &str) -> Result<Energy> {
+    let (kwh, cost): (Decimal, Decimal) = sqlx::query_as(
+        "select coalesce(sum(kwh), 0), coalesce(sum(cost), 0) from energy_day where source = $1 and day between $2 and $3",
+    )
+    .bind(source).bind(period.start_on).bind(period.end_on)
+    .fetch_one(&mut *db).await?;
+    let corrections = db::corrections(db, period.id).await?
+        .into_iter()
+        .filter(|c| c.source == source)
+        .map(|c| Correction { kwh: c.kwh, cost: c.cost, note: c.note })
+        .collect();
+    Ok(Energy { kwh, cost, corrections })
+}
+
+pub async fn monthly(db: &mut PgConnection, period: &db::Period) -> Result<Monthly> {
+    let rows: Vec<(NaiveDate, Decimal)> = sqlx::query_as(
+        "select date_trunc('month', day)::date, sum(kwh) from energy_day
+         where source = 'heating' and day between $1 and $2 group by 1",
+    ).bind(period.start_on).bind(period.end_on).fetch_all(db).await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Household electricity is billed once its meter has ever reported.
+pub async fn household(db: &mut PgConnection, period: &db::Period) -> Result<Option<Energy>> {
+    let used: bool = sqlx::query_scalar(
+        "select exists(select 1 from energy_day where source = 'household' and day between $1 and $2)
+             or exists(select 1 from correction where source = 'household' and period_id = $3)",
+    ).bind(period.start_on).bind(period.end_on).bind(period.id).fetch_one(&mut *db).await?;
+    Ok(if used { Some(energy(db, period, "household").await?) } else { None })
+}
+
+fn segments(readings: &[&db::Reading]) -> Option<Vec<Segment>> {
+    let mut start = readings.iter().find(|r| r.kind == "start")?.value;
+    let mut result = vec![];
+    for r in readings {
+        match r.kind.as_str() {
+            "swap_out" => result.push(Segment { start, end: r.value }),
+            "swap_in" => start = r.value,
+            _ => {}
+        }
+    }
+    result.push(Segment { start, end: readings.iter().find(|r| r.kind == "end")?.value });
+    Some(result)
+}
+
+/// What still has to be entered before a bill is possible.
+pub async fn missing(db: &mut PgConnection, period: &db::Period) -> Result<Vec<String>> {
+    let mut list = vec![];
+    let meters = db::meters(db).await?;
+    let readings = db::readings(db, period.id).await?;
+    for m in &meters {
+        for (kind, name) in [("start", "Anfangsstand"), ("end", "Endstand")] {
+            if !readings.iter().any(|r| r.meter_id == m.id && r.kind == kind) {
+                let party = if m.party == "tenant" { "Mieter" } else { "Vermieter" };
+                list.push(format!("{name} {}, {} ({party})", m.room, m.label));
+            }
+        }
+    }
+    if meters.is_empty() {
+        list.push("Räume mit Wasserzählern".into());
+    }
+    if period.water_invoice.is_none() {
+        list.push("Rechnung für Wasser und Abwasser".into());
+    }
+    for c in db::costs(db, period.id).await? {
+        if c.amount.is_none() {
+            list.push(format!("Betrag für {}", c.name));
+        }
+    }
+    for h in db::holds(db).await? {
+        list.push(format!("Unklarer Zählerstand: {}", h.entity));
+    }
+    let settings = db::settings(db).await?;
+    let e = &settings.entities;
+    for (unset, name) in [(e.price.is_empty(), "Strompreis"), (e.heating.is_empty(), "Stromzähler der Heizung"), (e.hot_water.is_empty(), "Stromzähler des Warmwassers")] {
+        if unset {
+            list.push(format!("{name} in den Einstellungen"));
+        }
+    }
+    let heating: bool = sqlx::query_scalar(
+        "select (exists(select 1 from energy_day where source = 'heating' and day between $1 and $2)
+                 or exists(select 1 from correction where source = 'heating' and period_id = $3))
+            and (exists(select 1 from energy_day where source = 'hot_water' and day between $1 and $2)
+                 or exists(select 1 from correction where source = 'hot_water' and period_id = $3))",
+    ).bind(period.start_on).bind(period.end_on).bind(period.id).fetch_one(&mut *db).await?;
+    if !heating && !e.heating.is_empty() && !e.hot_water.is_empty() {
+        list.push("Stromdaten für Heizung und Warmwasser".into());
+    }
+    if settings.landlord.name.is_empty() || settings.landlord.lines.is_empty() || settings.landlord.iban.is_empty() {
+        list.push("Absender und Bankverbindung".into());
+    }
+    Ok(list)
+}
+
+pub async fn figures(db: &mut PgConnection, period: &db::Period, tenancy: &db::Tenancy) -> Result<Figures> {
+    let list = missing(db, period).await?;
+    if !list.is_empty() {
+        return Err(conflict(format!("Es fehlt noch: {}.", list.join(", "))));
+    }
+    let readings = db::readings(db, period.id).await?;
+    let mut meters = vec![];
+    for m in db::meters(db).await? {
+        let own: Vec<_> = readings.iter().filter(|r| r.meter_id == m.id).collect();
+        meters.push(WaterMeter {
+            party: if m.party == "tenant" { Party::Tenant } else { Party::Landlord },
+            water: if m.water == "cold" { Water::Cold } else { Water::Warm },
+            segments: segments(&own).ok_or_else(|| conflict("Es fehlen Zählerstände."))?,
+            room: if m.suffix.is_empty() { m.room } else { format!("{}, {}", m.room, m.suffix) },
+        });
+    }
+    let fixed = db::costs(db, period.id).await?
+        .into_iter()
+        .map(|c| FixedCost {
+            id: c.uid.to_string(),
+            name: c.name,
+            amount: c.amount.unwrap_or_default(),
+            key: c.key,
+            tenant_units: c.tenant_units,
+            total_units: c.total_units,
+        })
+        .collect();
+    Ok(calc::calculate(BillInput {
+        start: period.start_on,
+        end: period.end_on,
+        heating: energy(db, period, "heating").await?,
+        hot_water: energy(db, period, "hot_water").await?,
+        household: household(db, period).await?,
+        meters,
+        water_invoice: period.water_invoice.unwrap_or_default(),
+        fixed,
+        down_payments: db::down_payments(db, tenancy.id).await?,
+        paid_override: period.paid_override,
+    })?)
+}
+
+pub struct Prepared {
+    pub pdf: Vec<u8>,
+    figures: Figures,
+    monthly: Monthly,
+    down_payment: NewDownPayment,
+    tenancy: db::Tenancy,
+}
+
+pub async fn prepare(app: &App, db: &mut PgConnection, period: &db::Period, request: &Request, draft: bool) -> Result<Prepared> {
+    if period.id != request.period {
+        return Err(conflict("Dieser Zeitraum ist schon abgerechnet. Bitte neu laden."));
+    }
+    let today = app.today();
+    if !draft && today <= period.end_on {
+        return Err(conflict("Der Zeitraum ist noch nicht zu Ende."));
+    }
+    if request.from.day() != 1 || request.from <= today {
+        return Err(invalid("Die neue Vorauszahlung muss in einem kommenden Monat beginnen."));
+    }
+    if request.down_payment < Decimal::ZERO || request.down_payment.normalize().scale() > 2 {
+        return Err(invalid("Ungültige Vorauszahlung."));
+    }
+    let tenancy = db::tenancy(db).await?.ok_or_else(|| conflict("Es ist kein Mieter eingetragen."))?;
+    let figures = figures(db, period, &tenancy).await?;
+    let monthly = monthly(db, period).await?;
+    let previous = db::bills(db).await?
+        .into_iter()
+        .next()
+        .filter(|b| b.tenancy_id == tenancy.id)
+        .map(|b| (b.figures.0, b.monthly.0));
+    let down_payment = NewDownPayment {
+        // in force right before the new amount starts
+        old: calc::down_payment_at(&figures.input.down_payments, request.from - Months::new(1)),
+        new: request.down_payment,
+        from: request.from,
+    };
+    let settings = db::settings(db).await?;
+
+    let (figures, monthly, down_payment, tenancy, pdf) = tokio::task::spawn_blocking(move || {
+        let recipient = pdf::Tenant { name: tenancy.name.clone(), lines: tenancy.lines.clone() };
+        let pdf = pdf::render(&pdf::Bill {
+            draft,
+            date: today,
+            landlord: &settings.landlord,
+            tenant: &recipient,
+            salutation: &tenancy.salutation,
+            figures: &figures,
+            monthly: &monthly,
+            previous: previous.as_ref(),
+            down_payment: &down_payment,
+        });
+        (figures, monthly, down_payment, tenancy, pdf)
+    })
+    .await
+    .map_err(internal)?;
+    Ok(Prepared { pdf: pdf.map_err(internal)?, figures, monthly, down_payment, tenancy })
+}
+
+pub fn folder(period: &db::Period) -> String {
+    format!("{}_{}", period.start_on, period.end_on)
+}
+
+pub async fn create(app: &App, request: Request, user: &str) -> Result<i32> {
+    let mut tx = app.pool.begin().await?;
+    let period = db::lock_period(&mut tx).await?;
+    let p = prepare(app, &mut tx, &period, &request, false).await?;
+
+    let file = Uuid::new_v4();
+    let path = format!("{0}/Abrechnung_{0}_{1}.pdf", folder(&period), &file.to_string()[..8]);
+    let hash = storage::sha256(&p.pdf);
+    app.storage.put(&path, "application/pdf", p.pdf).await?;
+
+    sqlx::query("insert into file (id, path, sha256, mime, party, tenancy_id) values ($1, $2, $3, 'application/pdf', 'tenant', $4)")
+        .bind(file).bind(&path).bind(hash).bind(p.tenancy.id)
+        .execute(&mut *tx).await?;
+    let bill: i32 = sqlx::query_scalar(
+        "insert into bill (period_id, tenancy_id, figures, monthly, down_payment, file_id, created_by)
+         values ($1, $2, $3, $4, $5, $6, $7) returning id",
+    )
+    .bind(period.id).bind(p.tenancy.id).bind(Json(&p.figures)).bind(Json(&p.monthly)).bind(Json(&p.down_payment)).bind(file).bind(user)
+    .fetch_one(&mut *tx).await?;
+    sqlx::query(
+        "insert into down_payment values ($1, $2, $3) on conflict (tenancy_id, month) do update set amount = excluded.amount",
+    )
+    .bind(p.tenancy.id).bind(p.down_payment.from).bind(p.down_payment.new)
+    .execute(&mut *tx).await?;
+
+    sqlx::query("update period set closed = true where id = $1").bind(period.id).execute(&mut *tx).await?;
+    let start = period.end_on + Days::new(1);
+    let next: i32 = sqlx::query_scalar("insert into period (start_on, end_on) values ($1, $2) returning id")
+        .bind(start).bind(year_end(start))
+        .fetch_one(&mut *tx).await?;
+    sqlx::query("update meter set hidden = true where retired").execute(&mut *tx).await?;
+    // only confirmed values, the photo stays with them
+    sqlx::query(
+        "insert into reading (meter_id, period_id, kind, value, file_id, carried, entered_by, entered_at)
+         select r.meter_id, $2, 'start', r.value, r.file_id, true, r.entered_by, r.entered_at
+         from reading r join meter m on m.id = r.meter_id
+         where r.period_id = $1 and r.kind = 'end' and not r.replaced and not m.hidden",
+    ).bind(period.id).bind(next).execute(&mut *tx).await?;
+    // the amounts are new every time
+    sqlx::query(
+        "insert into cost_item (uid, period_id, name, key, tenant_units, total_units)
+         select uid, $2, name, key, tenant_units, total_units from cost_item where period_id = $1 order by id",
+    ).bind(period.id).bind(next).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(bill)
+}
+
+pub fn year_end(start: NaiveDate) -> NaiveDate {
+    start + Months::new(12) - Days::new(1)
+}
+
+pub fn check_period(start: NaiveDate, end: NaiveDate) -> Result<()> {
+    if calc::valid_period(start, end) { Ok(()) } else { Err(Error::from(calc::CalcError::Period)) }
+}

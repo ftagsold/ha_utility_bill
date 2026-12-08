@@ -1,0 +1,9 @@
+/target
+/panel/node_modules
+/panel/dist
+/models/*.onnx
+# real meter photos and bills, never commit
+/testdata
+/samples
+.env
+.DS_Store
