@@ -148,29 +148,30 @@ pub async fn get(State(c): State<Context>) -> Result<Json<Value>> {
             };
         }
         state["missing"] = json!(missing);
-
-        let complete: Option<calc::Figures> = serde_json::from_value(state["preview"]["figures"].clone()).ok();
-        let previous = db::bills(db).await?.into_iter().next().filter(|b| b.tenancy_id == tenancy.id).map(|b| b.figures.0);
-        let costs = db::costs(db, period.id).await?;
-        let ids: Vec<String> = costs.iter().map(|c| format!("fixed:{}", c.uid)).collect();
-        let fixed: Vec<Fixed> = costs
-            .iter()
-            .zip(&ids)
-            .map(|(c, id)| Fixed { id, share: c.amount.map(|a| a * c.tenant_units / c.total_units) })
-            .collect();
-        state["estimate"] = json!(estimate(&Running {
-            start: period.start_on,
-            end: period.end_on,
-            today,
-            current: calc::down_payment_at(&payments, month),
-            heating: heating.total_cost(),
-            hot_water: hot_water.total_cost(),
-            household: household.as_ref().map(|e| e.total_cost()),
-            water_invoice: period.water_invoice,
-            fixed: &fixed,
-            previous: previous.as_ref(),
-            complete: complete.as_ref(),
-        }));
     }
+
+    // exact once everything is in, a forecast before that
+    let complete = if today > period.end_on { billing::figures(db, &period, &tenancy).await.ok() } else { None };
+    let previous = db::bills(db).await?.into_iter().next().filter(|b| b.tenancy_id == tenancy.id).map(|b| b.figures.0);
+    let costs = db::costs(db, period.id).await?;
+    let ids: Vec<String> = costs.iter().map(|c| format!("fixed:{}", c.uid)).collect();
+    let fixed: Vec<Fixed> = costs
+        .iter()
+        .zip(&ids)
+        .map(|(c, id)| Fixed { id, share: c.amount.map(|a| a * c.tenant_units / c.total_units) })
+        .collect();
+    state["estimate"] = json!(estimate(&Running {
+        start: period.start_on,
+        end: period.end_on,
+        today,
+        current: calc::down_payment_at(&payments, month),
+        heating: heating.total_cost(),
+        hot_water: hot_water.total_cost(),
+        household: household.as_ref().map(|e| e.total_cost()),
+        water_invoice: period.water_invoice,
+        fixed: &fixed,
+        previous: previous.as_ref(),
+        complete: complete.as_ref(),
+    }));
     Ok(Json(state))
 }

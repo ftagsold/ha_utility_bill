@@ -3,7 +3,7 @@
 import { html, nothing, type TemplateResult } from "lit";
 import { amount, date, euro, firstOfMonth, kwh, month, number, parse, plain, snapToMonth, todo, entityName, entityValue, isMeter, isPrice, likelyPrice, type Cost, type Entities, type Source, type Meter, type Room } from "./lib";
 import type { Field, Panel } from "./panel";
-import { balance, heatingChart, icon, row } from "./ui";
+import { balance, heatingChart, icon, row, verdict, verdictTag } from "./ui";
 
 const lines = (text: string) => text.split("\n").map((l) => l.trim()).filter(Boolean);
 const sources: Record<string, string> = { heating: "Heizung", hot_water: "Warmwasser", household: "Haushaltsstrom", landlord: "Eigener Strom" };
@@ -39,24 +39,6 @@ function missingRows(missing: string[]): { text: string; readings: number; tenan
     text: key.replace(/ \((Mieter|Vermieter)\)$/, ""), readings: key === list[0] ? 0 : list.length, tenant: key.endsWith(" (Mieter)"),
   }));
 }
-
-/** Compares what the tenants pay with what they will probably need. */
-function verdict(p: Panel, gauge: boolean): TemplateResult {
-  const e = p.state!.estimate;
-  if (!e) return html`<p class="small muted">Ob der Betrag passt, zeigt sich nach der ersten Abrechnung.</p>`;
-  const current = Number(p.state!.down_payment.current);
-  const need = Number(e.monthly);
-  const top = Math.max(current, need, 1) * 1.15;
-  const text = `Voraussichtlich nötig: ${euro(need)} im Monat`;
-  return html`${gauge ? html`<div class="gauge" role="img" aria-label="Vorauszahlung ${euro(current)}, ${text}"><span style="width:${(current / top) * 100}%"></span><i style="left:${(need / top) * 100}%"></i></div>` : nothing}
-    <p class="small muted">${text}</p>`;
-}
-const verdictTag = (p: Panel) => {
-  const e = p.state!.estimate;
-  if (!e) return nothing;
-  const [css, label] = { too_low: ["low", "▼ Zu niedrig"], fits: ["ok", "Passt"], too_high: ["todo", "▲ Zu hoch"] }[e.verdict];
-  return html`<span class="tag ${css}">${label}</span>`;
-};
 
 export function overview(p: Panel): TemplateResult {
   const s = p.state!;
@@ -107,7 +89,7 @@ export function overview(p: Panel): TemplateResult {
       <section class="card"><span class="muted">Warmwasser, ganzes Haus</span><span class="mid">${kwh(s.energy.hot_water.kwh)}</span><span class="small muted">${euro(s.energy.hot_water.cost)}</span></section>
       ${s.energy.household ? html`<section class="card"><span class="muted">Haushaltsstrom der Mieter</span><span class="mid">${kwh(s.energy.household.kwh)}</span><span class="small muted">${euro(s.energy.household.cost)}</span></section>` : nothing}
       ${s.settings.entities.landlord.length ? html`<section class="card"><span class="muted">Eigener Strom</span><span class="mid">${kwh(s.energy.landlord?.kwh ?? 0)}</span></section>` : nothing}
-      <section class="card"><div class="row"><span class="muted grow">Vorauszahlung der Mieter</span>${verdictTag(p)}</div><span class="mid">${euro(s.down_payment.current)}</span>${verdict(p, false)}</section>
+      <section class="card"><div class="row"><span class="muted grow">Vorauszahlung der Mieter</span>${verdictTag(s)}</div><span class="mid">${euro(s.down_payment.current)}</span>${verdict(s, false)}</section>
     </div>`;
 }
 
@@ -236,8 +218,8 @@ export function costs(p: Panel): TemplateResult {
       </section>
       </div>
       <section class="card">
-        <div class="row"><h2 class="grow">Vorauszahlung der Mieter</h2>${verdictTag(p)}</div>
-        <div>${verdict(p, true)}</div>
+        <div class="row"><h2 class="grow">Vorauszahlung der Mieter</h2>${verdictTag(s)}</div>
+        <div>${verdict(s, true)}</div>
         <form class="row" style="align-items:end;flex-wrap:wrap" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/down-payments", { amount: money(v("amount")), month: `${v("from").slice(0, 8)}01` }))}>
           <label class="field grow" style="min-width:110px">Monatlich<input name="amount" inputmode="decimal" .value=${amount(s.down_payment.current)}></label>
           <label class="field grow" style="min-width:150px">Gilt ab<input name="from" type="date" required min=${firstOfMonth(period.start_on, 0)} .value=${firstOfMonth(s.today, 1)} @change=${snapToMonth}></label>

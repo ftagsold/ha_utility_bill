@@ -6,7 +6,7 @@ import * as landlord from "./landlord";
 import "./reading";
 import type { ReadingView } from "./reading";
 import { style } from "./style";
-import { bills, heatingChart, icon, row } from "./ui";
+import { bills, heatingChart, icon, row, verdict, verdictTag } from "./ui";
 
 export interface Field {
   name: string;
@@ -35,7 +35,7 @@ interface Picker {
 type Tab = "settings" | "overview" | "readings" | "rooms" | "costs" | "bill" | "archive" | "now";
 
 const tabs: Record<string, [Tab, string][]> = {
-  tenant: [["readings", "Ablesung"], ["now", "Aktuell"], ["archive", "Abrechnungen"]],
+  tenant: [["now", "Aktuell"], ["readings", "Ablesung"], ["archive", "Abrechnungen"]],
   landlord: [["overview", "Übersicht"], ["readings", "Ablesung"], ["rooms", "Räume"], ["costs", "Kosten"], ["bill", "Abrechnung"], ["archive", "Archiv"], ["settings", "Einstellungen"]],
 };
 
@@ -377,10 +377,15 @@ export class Panel extends LitElement {
     const e = s.energy;
     const next = s.down_payment.next;
     const share = e.hot_water.share;
-    return html`<div class="grid2">
+    const need = s.meters.filter((m) => todo(m, s.period!.open));
+    return html`${need.length ? html`<section class="card"><div class="head">
+        <div class="grow"><h2>Noch ${need.length} Zähler abzulesen</h2><p class="small muted">Bitte zum ${dayMonth(s.period!.end_on)}.</p></div>
+        <button class="btn" @click=${() => this.go("readings")}>Jetzt ablesen</button></div></section>` : nothing}
+      <div class="grid2">
       <section class="card">
-        <span class="muted">Ihre monatliche Vorauszahlung</span>
+        <div class="row"><span class="muted grow">Ihre monatliche Vorauszahlung</span>${verdictTag(s)}</div>
         <span class="big">${euro(s.down_payment.current)}</span>
+        <div>${verdict(s, true)}</div>
         <p class="small muted">${next ? html`Ab ${month(next.from)}: <span class="num">${euro(next.amount)}</span>` : "Nach der nächsten Abrechnung kann sich der Betrag ändern."}</p>
       </section>
       <section class="card">
