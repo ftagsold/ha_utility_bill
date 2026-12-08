@@ -49,7 +49,7 @@ export const style = css`
   .tabs { display: flex; gap: 4px; background: var(--card); border-radius: 16px; padding: 4px; box-shadow: var(--ha-card-box-shadow, 0 1px 3px rgba(0, 0, 0, 0.08)); overflow-x: auto; scrollbar-width: none; }
   button { font: inherit; color: inherit; }
   .tabs button { flex: 1; min-height: 44px; padding: 0 14px; border: 0; border-radius: 12px; background: none; color: var(--muted); font-weight: 500; font-size: 14px; white-space: nowrap; cursor: pointer; }
-  .tabs button[aria-selected="true"] { background: var(--tint); color: var(--accent); }
+  .tabs button:is([aria-selected="true"], [aria-pressed="true"]) { background: var(--tint); color: var(--accent); }
   .btn { min-height: 48px; border: 0; border-radius: 14px; padding: 0 20px; font-weight: 500; background: var(--accent); color: var(--on); display: inline-flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; white-space: nowrap; }
   .btn.quiet { background: var(--soft); color: var(--ink); }
   .btn.sm { min-height: 44px; padding: 0 14px; font-size: 14px; }
@@ -61,6 +61,10 @@ export const style = css`
   .tag { font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 99px; background: var(--soft); color: var(--muted); white-space: nowrap; }
   .tag.ok { background: var(--oktint); color: var(--ok); }
   .tag.todo { background: var(--tint); color: var(--accent); }
+  .tag.low { background: color-mix(in srgb, var(--bad) 16%, var(--card)); color: color-mix(in srgb, var(--bad) 80%, var(--ink)); }
+  .gauge { position: relative; height: 8px; border-radius: 4px; background: var(--soft); margin: 6px 0; }
+  .gauge > span { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
+  .gauge > i { position: absolute; top: -5px; bottom: -5px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--ink); }
   .check { width: 64px; height: 64px; border-radius: 50%; background: var(--oktint); color: var(--ok); display: grid; place-items: center; }
   .check .ic { width: 32px; height: 32px; }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: none; }

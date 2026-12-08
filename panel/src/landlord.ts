@@ -33,13 +33,30 @@ export const setup = (p: Panel): TemplateResult => html`<section class="card cen
 const isSilent = (seen: string) => Date.now() - Date.parse(seen) > 24 * 3600_000;
 
 /** One line per room, otherwise many rooms make an endless list. */
-function missingRows(missing: string[]): { text: string; tenant: boolean }[] {
+function missingRows(missing: string[]): { text: string; readings: number; tenant: boolean }[] {
   const groups = Map.groupBy(missing, (m) => m.match(/^(?:Anfangsstand|Endstand) (.+), [^,]+ (\((?:Mieter|Vermieter)\))$/)?.slice(1).join(" ") ?? m);
-  return [...groups].map(([key, list]) => {
-    const clean = (text: string) => text.replace(/ \((Mieter|Vermieter)\)$/, "");
-    return { text: list.length === 1 ? clean(list[0]) : `${clean(key)}: ${list.length} Ablesungen`, tenant: list[0].endsWith(" (Mieter)") };
-  });
+  return [...groups].map(([key, list]) => ({
+    text: key.replace(/ \((Mieter|Vermieter)\)$/, ""), readings: key === list[0] ? 0 : list.length, tenant: key.endsWith(" (Mieter)"),
+  }));
 }
+
+/** Compares what the tenants pay with what they will probably need. */
+function verdict(p: Panel, gauge: boolean): TemplateResult {
+  const e = p.state!.estimate;
+  if (!e) return html`<p class="small muted">Ob der Betrag passt, zeigt sich nach der ersten Abrechnung.</p>`;
+  const current = Number(p.state!.down_payment.current);
+  const need = Number(e.monthly);
+  const top = Math.max(current, need, 1) * 1.15;
+  const text = `Voraussichtlich nötig: ${euro(need)} im Monat`;
+  return html`${gauge ? html`<div class="gauge" role="img" aria-label="Vorauszahlung ${euro(current)}, ${text}"><span style="width:${(current / top) * 100}%"></span><i style="left:${(need / top) * 100}%"></i></div>` : nothing}
+    <p class="small muted">${text}</p>`;
+}
+const verdictTag = (p: Panel) => {
+  const e = p.state!.estimate;
+  if (!e) return nothing;
+  const [css, label] = { too_low: ["low", "▼ Zu niedrig"], fits: ["ok", "Passt"], too_high: ["todo", "▲ Zu hoch"] }[e.verdict];
+  return html`<span class="tag ${css}">${label}</span>`;
+};
 
 export function overview(p: Panel): TemplateResult {
   const s = p.state!;
@@ -83,14 +100,14 @@ export function overview(p: Panel): TemplateResult {
           submit: (v) => p.act("POST", `/holds/${h.id}`, { kwh: v.kwh }),
         })}>Klären</button></div></section>`)}
     ${count ? html`<section class="card"><h2>${open ? "Was noch fehlt" : "Bis zur Abrechnung nötig"}</h2><div class="list two">${missingRows(s.missing).map((m) =>
-        html`<div class="row"><span class="grow">${m.text}</span><span class="tag ${m.tenant ? "" : "todo"}">${m.tenant ? "Mieter" : "Sie"}</span></div>`)}</div></section>` : nothing}
+        html`<div class="row"><span class="grow">${m.text}</span>${m.readings ? html`<span class="tag" aria-label="${m.readings} fehlende Ablesungen" title="Fehlende Ablesungen">${m.readings}</span>` : nothing}<span class="tag ${m.tenant ? "" : "todo"}">${m.tenant ? "Mieter" : "Sie"}</span></div>`)}</div></section>` : nothing}
     <div class="grid2">${state}${chart}</div>
     <div class="grid3">
       <section class="card"><span class="muted">Heizung</span><span class="mid">${kwh(s.energy.heating.kwh)}</span><span class="small muted">${euro(s.energy.heating.cost)}</span></section>
       <section class="card"><span class="muted">Warmwasser, ganzes Haus</span><span class="mid">${kwh(s.energy.hot_water.kwh)}</span><span class="small muted">${euro(s.energy.hot_water.cost)}</span></section>
       ${s.energy.household ? html`<section class="card"><span class="muted">Haushaltsstrom der Mieter</span><span class="mid">${kwh(s.energy.household.kwh)}</span><span class="small muted">${euro(s.energy.household.cost)}</span></section>` : nothing}
       ${s.settings.entities.landlord.length ? html`<section class="card"><span class="muted">Eigener Strom</span><span class="mid">${kwh(s.energy.landlord?.kwh ?? 0)}</span></section>` : nothing}
-      <section class="card"><span class="muted">Vorauszahlung der Mieter</span><span class="mid">${euro(s.down_payment.current)}</span><span class="small muted">${euro(s.energy.paid_so_far)} in diesem Zeitraum</span></section>
+      <section class="card"><div class="row"><span class="muted grow">Vorauszahlung der Mieter</span>${verdictTag(p)}</div><span class="mid">${euro(s.down_payment.current)}</span>${verdict(p, false)}</section>
     </div>`;
 }
 
@@ -204,6 +221,7 @@ export function costs(p: Panel): TemplateResult {
   };
   return html`
     <div class="grid2">
+      <div class="stack">
       <section class="card">
         <div class="row"><h2 class="grow">Wasser und Abwasser</h2>${body.water_invoice === null ? html`<span class="tag todo">Fehlt noch</span>` : html`<span class="tag ok">${euro(body.water_invoice)}</span>`}</div>
         <form class="row" style="align-items:end" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/period", { ...body, water_invoice: v("amount").trim() ? money(v("amount")) : null }))}>
@@ -211,8 +229,15 @@ export function costs(p: Panel): TemplateResult {
           <button class="btn quiet">Speichern</button></form>
         <p class="small muted">Wird nach gemessenem Wasser aufgeteilt.</p>
       </section>
+      <section class="card"><h2>Zeitraum</h2>
+        <form class="row" style="align-items:end" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/period", { ...body, end_on: v("end_on") }))}>
+          <label class="field grow">Letzter Tag<input name="end_on" type="date" required .value=${period.end_on}></label><button class="btn quiet">Speichern</button></form>
+        <p class="small muted">Höchstens zwölf Monate. Bei einem Auszug auf den letzten Miettag legen.</p>
+      </section>
+      </div>
       <section class="card">
-        <h2>Vorauszahlung der Mieter</h2>
+        <div class="row"><h2 class="grow">Vorauszahlung der Mieter</h2>${verdictTag(p)}</div>
+        <div>${verdict(p, true)}</div>
         <form class="row" style="align-items:end;flex-wrap:wrap" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/down-payments", { amount: money(v("amount")), month: `${v("from").slice(0, 8)}01` }))}>
           <label class="field grow" style="min-width:110px">Monatlich<input name="amount" inputmode="decimal" .value=${amount(s.down_payment.current)}></label>
           <label class="field grow" style="min-width:150px">Gilt ab<input name="from" type="date" required min=${firstOfMonth(period.start_on, 0)} .value=${firstOfMonth(s.today, 1)} @change=${snapToMonth}></label>
@@ -231,11 +256,6 @@ export function costs(p: Panel): TemplateResult {
         : html`<p class="muted">Zum Beispiel Grundsteuer, Versicherung oder Müllabfuhr.</p>`}
     </section>
     <div class="grid2">
-      <section class="card"><h2>Zeitraum</h2>
-        <form class="row" style="align-items:end" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/period", { ...body, end_on: v("end_on") }))}>
-          <label class="field grow">Letzter Tag<input name="end_on" type="date" required .value=${period.end_on}></label><button class="btn quiet">Speichern</button></form>
-        <p class="small muted">Höchstens zwölf Monate. Bei einem Auszug auf den letzten Miettag legen.</p>
-      </section>
       <section class="card">
         <div class="head"><h2>Stromkorrekturen</h2><button class="btn quiet sm" @click=${() => p.ask({
           title: "Stromkorrektur",

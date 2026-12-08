@@ -1,7 +1,7 @@
 //! Everything a panel shows, filtered by role.
 
 use super::{Context, Role, readings::OPEN_DAYS};
-use crate::{billing, calc::{self, Party}, compare::compare, db, error::Result, pdf};
+use crate::{billing, calc::{self, Party}, compare::compare, db, error::Result, estimate::{Fixed, Running, estimate}, pdf};
 use axum::{Json, extract::State};
 use chrono::{Datelike, Days};
 use rust_decimal::Decimal;
@@ -85,7 +85,7 @@ pub async fn get(State(c): State<Context>) -> Result<Json<Value>> {
     state["energy"] = json!({
         "heating": { "kwh": heating.total_kwh(), "cost": calc::cents(heating.total_cost()) },
         "hot_water": { "kwh": hot_water.total_kwh(), "cost": calc::cents(hot_water.total_cost()), "share": share },
-        "household": household.map(|e| json!({ "kwh": e.total_kwh(), "cost": calc::cents(e.total_cost()) })),
+        "household": household.as_ref().map(|e| json!({ "kwh": e.total_kwh(), "cost": calc::cents(e.total_cost()) })),
         "monthly": billing::monthly(db, &period).await?,
         "cost_so_far": calc::cents(so_far),
         "paid_so_far": calc::down_payments_due(&payments, period.start_on, until),
@@ -148,6 +148,29 @@ pub async fn get(State(c): State<Context>) -> Result<Json<Value>> {
             };
         }
         state["missing"] = json!(missing);
+
+        let complete: Option<calc::Figures> = serde_json::from_value(state["preview"]["figures"].clone()).ok();
+        let previous = db::bills(db).await?.into_iter().next().filter(|b| b.tenancy_id == tenancy.id).map(|b| b.figures.0);
+        let costs = db::costs(db, period.id).await?;
+        let ids: Vec<String> = costs.iter().map(|c| format!("fixed:{}", c.uid)).collect();
+        let fixed: Vec<Fixed> = costs
+            .iter()
+            .zip(&ids)
+            .map(|(c, id)| Fixed { id, share: c.amount.map(|a| a * c.tenant_units / c.total_units) })
+            .collect();
+        state["estimate"] = json!(estimate(&Running {
+            start: period.start_on,
+            end: period.end_on,
+            today,
+            current: calc::down_payment_at(&payments, month),
+            heating: heating.total_cost(),
+            hot_water: hot_water.total_cost(),
+            household: household.as_ref().map(|e| e.total_cost()),
+            water_invoice: period.water_invoice,
+            fixed: &fixed,
+            previous: previous.as_ref(),
+            complete: complete.as_ref(),
+        }));
     }
     Ok(Json(state))
 }

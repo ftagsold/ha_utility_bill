@@ -42,7 +42,7 @@ const tabs: Record<string, [Tab, string][]> = {
 export class Panel extends LitElement {
   static properties = {
     hass: { attribute: false }, narrow: { type: Boolean }, panel: { attribute: false },
-    state: { state: true }, failed: { state: true }, tab: { state: true }, reading: { state: true }, room: { state: true },
+    state: { state: true }, failed: { state: true }, tab: { state: true }, reading: { state: true }, room: { state: true }, bill: { state: true },
     dialog: { state: true }, picker: { state: true }, search: { state: true }, dialogError: { state: true }, busy: { state: true },
   };
   declare hass: Hass;
@@ -53,6 +53,8 @@ export class Panel extends LitElement {
   declare tab: Tab | null;
   declare reading: { meter: number; kind: "start" | "end" } | null;
   declare room: number | null;
+  /** Bill on screen in the archive, the newest if null. */
+  declare bill: number | null;
   declare dialog: Dialog | null;
   declare picker: Picker | null;
   declare search: string;
@@ -67,7 +69,7 @@ export class Panel extends LitElement {
   constructor() {
     super();
     this.state = this.tab = this.reading = this.dialog = this.picker = null;
-    this.room = null;
+    this.room = this.bill = null;
     this.failed = this.dialogError = this.search = "";
     this.busy = false;
   }
@@ -179,7 +181,7 @@ export class Panel extends LitElement {
     const view = this.renderRoot.querySelector<ReadingView>("ub-reading");
     if (view?.unsaved && !confirm("Das Foto ist noch nicht gespeichert. Trotzdem verlassen?")) return;
     this.reading = null;
-    this.room = null;
+    this.room = this.bill = null;
     this.tab = tab;
     window.scrollTo(0, 0);
     void this.load();
@@ -404,7 +406,7 @@ export class Panel extends LitElement {
 
   private renderTab() {
     const s = this.state!;
-    if (this.tab === "archive") return bills(s.bills, s.role === "tenant", (b) => this.run(() => this.api.open(`/bills/${b.id}/pdf`)));
+    if (this.tab === "archive") return bills(s.bills, s.role === "tenant", this.bill, (id) => (this.bill = id), (b) => this.run(() => this.api.open(`/bills/${b.id}/pdf`)));
     if (this.tab === "settings") return landlord.settings(this);
     if (!s.period) return s.role === "landlord" ? landlord.setup(this) : html`<section class="card center"><h2>Bald geht es los</h2><p class="muted">Ihr Vermieter richtet die Nebenkosten gerade ein.</p></section>`;
     switch (this.tab) {

@@ -70,29 +70,26 @@ export function heatingChart(monthly: Record<string, string>): TemplateResult | 
   </section>`;
 }
 
-export function bills(list: Bill[], own: boolean, open: (bill: Bill) => void): TemplateResult {
+export function bills(list: Bill[], own: boolean, selected: number | null, select: (id: number) => void, open: (bill: Bill) => void): TemplateResult {
   if (!list.length) {
     return html`<section class="card center"><h2>Noch keine Abrechnung</h2><p class="muted">Hier erscheinen alle Abrechnungen, sobald die erste fertig ist.</p></section>`;
   }
-  const [latest, ...older] = list;
+  const index = Math.max(0, list.findIndex((b) => b.id === selected));
+  const bill = list[index];
   return html`
+    ${list.length > 1 ? html`<div class="tabs" role="group" aria-label="Zeitraum">${list.map((b) => html`<button aria-pressed=${b === bill} @click=${() => select(b.id)}>${b.label}</button>`)}</div>` : nothing}
     <section class="card">
       <div class="head">
-        <div><p class="muted" style="margin-bottom:8px">${latest.label} · ${balance(latest.figures, own)}</p>
-          <span class="big">${euro(Math.abs(Number(latest.figures.balance)))}</span></div>
+        <div><p class="muted" style="margin-bottom:8px">${bill.label} · ${balance(bill.figures, own)}</p>
+          <span class="big">${euro(Math.abs(Number(bill.figures.balance)))}</span></div>
         <div class="list grow" style="max-width:400px;min-width:240px">
-          ${row(html`<span class="muted">Kosten</span>`, euro(latest.figures.total))}
-          ${row(html`<span class="muted">Vorauszahlungen</span>`, euro(latest.figures.paid))}
+          ${row(html`<span class="muted">Kosten</span>`, euro(bill.figures.total))}
+          ${row(html`<span class="muted">Vorauszahlungen</span>`, euro(bill.figures.paid))}
         </div>
       </div>
-      <button class="btn" @click=${() => open(latest)}>${icon("download")}PDF öffnen</button>
+      <button class="btn" @click=${() => open(bill)}>${icon("download")}PDF öffnen</button>
     </section>
-    ${latest.comparison
-      ? comparison(latest, older[0].label)
-      : html`<section class="card"><h2>Kosten</h2><div class="list">${latest.figures.lines.map((l) => row(l.name, euro(l.share)))}</div></section>`}
-    ${older.length
-      ? html`<section class="card"><h2>Frühere Abrechnungen</h2><div class="list">${older.map((b) => html`<div class="row">
-          <div class="grow">${b.label}<div class="small muted">Kosten ${euro(b.figures.total)}, ${balance(b.figures, own)} ${euro(Math.abs(Number(b.figures.balance)))}</div></div>
-          <button class="btn quiet sm" @click=${() => open(b)}>PDF</button></div>`)}</div></section>`
-      : nothing}`;
+    ${bill.comparison
+      ? comparison(bill, list[index + 1].label)
+      : html`<section class="card"><h2>Kosten</h2><div class="list">${bill.figures.lines.map((l) => row(l.name, euro(l.share)))}</div></section>`}`;
 }

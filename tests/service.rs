@@ -238,7 +238,7 @@ async fn tenant_reaches_nothing_of_the_landlord(pool: PgPool) {
     }
     let own = b.state(Role::Tenant).await;
     assert!(own["meters"].as_array().unwrap().iter().all(|m| m["party"] == "tenant"));
-    for key in ["settings", "costs", "rooms", "missing", "holds", "preview"] {
+    for key in ["settings", "costs", "rooms", "missing", "holds", "preview", "estimate"] {
         assert!(own.get(key).is_none(), "{key}");
     }
     assert_eq!(own["down_payment"]["current"], "100");
@@ -269,6 +269,8 @@ async fn bill_closes_the_period_and_opens_the_next(pool: PgPool) {
     // heating 400 * 0.3, hot water 200 * 0.3 * 10/40, water 700 * 30/100, waste 50 * 2/5
     assert_eq!(bills[0]["figures"]["total"], "365.00");
     assert_eq!(bills[0]["figures"]["paid"], "1200.00");
+    // costs of 365 a year, 100 a month is far too much
+    assert_eq!(state["estimate"]["verdict"], "too_high");
     assert_eq!(state["period"]["start_on"], "2028-01-01");
     assert_eq!(state["period"]["end_on"], "2028-12-31");
     assert_eq!(state["down_payment"]["current"], "100");

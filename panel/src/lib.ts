@@ -89,6 +89,7 @@ export interface State {
   corrections: { id: number; source: string; kwh: string; cost: string; note: string }[];
   holds: { id: number; source: string; entity: string; raw: string; last: string; since: string }[];
   missing: string[];
+  estimate: { total: string; monthly: string; verdict: "too_low" | "fits" | "too_high" } | null;
   preview: { suggestion?: string; figures?: Figures; error?: string } | null;
 }
 

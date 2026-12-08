@@ -5,6 +5,7 @@ pub mod compare;
 pub mod db;
 pub mod energy;
 pub mod error;
+pub mod estimate;
 pub mod pdf;
 pub mod storage;
 
