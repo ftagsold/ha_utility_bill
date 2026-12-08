@@ -128,9 +128,9 @@ pub async fn get(State(c): State<Context>) -> Result<Json<Value>> {
     if landlord {
         state["period"]["water_invoice"] = json!(period.water_invoice);
         state["period"]["paid_override"] = json!(period.paid_override);
-        let rooms: Vec<(i32, String, String, i32)> =
-            sqlx::query_as("select id, name, party, position from room where not hidden order by party desc, position, id").fetch_all(&mut *db).await?;
-        state["rooms"] = rooms.iter().map(|(id, name, party, position)| json!({ "id": id, "name": name, "party": party, "position": position })).collect();
+        let rooms: Vec<(i32, String, String, i32, bool)> =
+            sqlx::query_as("select id, name, party, position, retired from room where not hidden order by party desc, position, id").fetch_all(&mut *db).await?;
+        state["rooms"] = rooms.iter().map(|(id, name, party, position, retired)| json!({ "id": id, "name": name, "party": party, "position": position, "retired": retired })).collect();
         state["costs"] = json!(db::costs(db, period.id).await?);
         state["corrections"] = json!(db::corrections(db, period.id).await?);
         state["holds"] = json!(db::holds(db).await?);

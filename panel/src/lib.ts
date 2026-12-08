@@ -56,7 +56,7 @@ export interface Bill {
   down_payment: { old: string; new: string; from: string };
 }
 export interface Cost { id: number; name: string; amount: string | null; key: string; tenant_units: string; total_units: string }
-export interface Room { id: number; name: string; party: Party; position: number }
+export interface Room { id: number; name: string; party: Party; position: number; retired: boolean }
 export interface Address { name: string; lines: string[]; salutation: string }
 export interface Settings {
   landlord: { name: string; lines: string[]; iban: string };

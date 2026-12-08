@@ -79,13 +79,17 @@ export const style = css`
   /* what a taller neighbour leaves over goes into the rows */
   .card > .list { flex: 1; }
   .card > .list > * { flex: 1 0 auto; }
+  /* long lists in two columns */
+  .list.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); column-gap: 40px; }
+  .list.two > * { padding: 14px 0; border-top: 1px solid var(--line); }
+  .list.two > :last-child:nth-child(odd) { grid-column: 1 / -1; }
   .card > .btn:last-child { margin-top: auto; }
   .stack { display: flex; flex-direction: column; gap: 16px; }
   .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
   .head > .grow { flex: 1 1 220px; }
   .pair { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
   .pair span { height: 9px; border-radius: 0 4px 4px 0; display: block; }
-  .cols { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; flex: 1; min-height: 140px; border-bottom: 1px solid var(--line); }
+  .cols { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; flex: 1; min-height: 140px; max-height: 220px; border-bottom: 1px solid var(--line); }
   .cols > * { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; min-height: 0; }
   .cols small { font-size: 11px; line-height: 18px; color: var(--muted); white-space: nowrap; letter-spacing: -0.02em; }
   .cols i { width: 100%; background: var(--heat); border-radius: 4px 4px 0 0; }

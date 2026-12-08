@@ -250,6 +250,9 @@ pub async fn create(app: &App, request: Request, user: &str) -> Result<i32> {
         .bind(start).bind(year_end(start))
         .fetch_one(&mut *tx).await?;
     sqlx::query("update meter set hidden = true where retired").execute(&mut *tx).await?;
+    sqlx::query(
+        "update room set hidden = true where retired and not exists(select 1 from meter where room_id = room.id and not meter.hidden)",
+    ).execute(&mut *tx).await?;
     // only confirmed values, the photo stays with them
     sqlx::query(
         "insert into reading (meter_id, period_id, kind, value, file_id, carried, entered_by, entered_at)

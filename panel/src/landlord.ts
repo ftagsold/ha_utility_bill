@@ -32,6 +32,15 @@ export const setup = (p: Panel): TemplateResult => html`<section class="card cen
 /** Home Assistant reports every minute, a day without news needs a look. */
 const isSilent = (seen: string) => Date.now() - Date.parse(seen) > 24 * 3600_000;
 
+/** One line per room, otherwise many rooms make an endless list. */
+function missingRows(missing: string[]): { text: string; tenant: boolean }[] {
+  const groups = Map.groupBy(missing, (m) => m.match(/^(?:Anfangsstand|Endstand) (.+), [^,]+ (\((?:Mieter|Vermieter)\))$/)?.slice(1).join(" ") ?? m);
+  return [...groups].map(([key, list]) => {
+    const clean = (text: string) => text.replace(/ \((Mieter|Vermieter)\)$/, "");
+    return { text: list.length === 1 ? clean(list[0]) : `${clean(key)}: ${list.length} Ablesungen`, tenant: list[0].endsWith(" (Mieter)") };
+  });
+}
+
 export function overview(p: Panel): TemplateResult {
   const s = p.state!;
   const count = s.missing.length;
@@ -73,13 +82,9 @@ export function overview(p: Panel): TemplateResult {
           fields: [{ name: "kwh", label: "Verbrauch in kWh", type: "number", value: plain(Math.max(0, Number(h.raw) - Number(h.last))) }],
           submit: (v) => p.act("POST", `/holds/${h.id}`, { kwh: v.kwh }),
         })}>Klären</button></div></section>`)}
-    <div class="grid2">
-      ${count ? html`<section class="card"><h2>${open ? "Was noch fehlt" : "Bis zur Abrechnung nötig"}</h2><div class="list">${s.missing.map((m) => {
-        const tenant = m.endsWith(" (Mieter)");
-        return html`<div class="row"><span class="grow">${m.replace(/ \((Mieter|Vermieter)\)$/, "")}</span><span class="tag ${tenant ? "" : "todo"}">${tenant ? "Mieter" : "Sie"}</span></div>`;
-      })}</div></section>` : nothing}
-      ${count ? html`<div class="stack">${state}${chart}</div>` : html`${state}${chart}`}
-    </div>
+    ${count ? html`<section class="card"><h2>${open ? "Was noch fehlt" : "Bis zur Abrechnung nötig"}</h2><div class="list two">${missingRows(s.missing).map((m) =>
+        html`<div class="row"><span class="grow">${m.text}</span><span class="tag ${m.tenant ? "" : "todo"}">${m.tenant ? "Mieter" : "Sie"}</span></div>`)}</div></section>` : nothing}
+    <div class="grid2">${state}${chart}</div>
     <div class="grid3">
       <section class="card"><span class="muted">Heizung</span><span class="mid">${kwh(s.energy.heating.kwh)}</span><span class="small muted">${euro(s.energy.heating.cost)}</span></section>
       <section class="card"><span class="muted">Warmwasser, ganzes Haus</span><span class="mid">${kwh(s.energy.hot_water.kwh)}</span><span class="small muted">${euro(s.energy.hot_water.cost)}</span></section>
@@ -90,6 +95,20 @@ export function overview(p: Panel): TemplateResult {
 }
 
 // ---- rooms ----
+
+/** Whatever was read is either billed once more or dropped. */
+const removal = (p: Panel, title: string, read: boolean, path: string, done?: () => void) => p.ask({
+  title,
+  text: read ? "Es gibt schon Ablesungen. Was soll mit dem Verbrauch dieses Zeitraums passieren?" : "Es gibt noch keine Ablesung. Das lässt sich nicht rückgängig machen.",
+  fields: read ? [{ name: "how", label: "Verbrauch", type: "select", options: [["bill", "Noch einmal abrechnen, danach entfernen"], ["now", "Nicht abrechnen, sofort entfernen"]] }] : [],
+  confirm: "Entfernen",
+  submit: async (v) => {
+    await p.act("DELETE", v.how === "now" ? `${path}?now=true` : path);
+    done?.();
+  },
+});
+const removeRoom = (p: Panel, r: Room) =>
+  removal(p, `${r.name} entfernen?`, p.state!.meters.some((m) => m.room_id === r.id && m.readings.length), `/rooms/${r.id}`, () => (p.room = null));
 
 function roomEditor(p: Panel, r: Room): TemplateResult {
   const meters = p.state!.meters.filter((m) => m.room_id === r.id);
@@ -112,11 +131,7 @@ function roomEditor(p: Panel, r: Room): TemplateResult {
           fields: [{ name: "old_end", label: "Letzter Stand des alten Zählers", type: "meter" }, { name: "new_start", label: "Erster Stand des neuen Zählers", type: "meter", value: "0" }, ...size(m)],
           submit: (v) => p.act("POST", `/meters/${m.id}/swap`, { old_end: v.old_end, new_start: v.new_start, ...int(v) }),
         })}>Getauscht</button>` : nothing}
-        <button class="btn quiet sm" aria-label="${m.label} entfernen" @click=${() => p.ask({
-          title: `${m.label} entfernen?`,
-          text: m.readings.length ? "Der Zähler wird noch einmal abgerechnet und verschwindet danach. Bis dahin lässt sich das rückgängig machen." : "Es gibt noch keine Ablesung, der Zähler verschwindet sofort.",
-          fields: [], confirm: "Entfernen", submit: () => p.act("DELETE", `/meters/${m.id}`),
-        })}>Entfernen</button>`}
+        <button class="btn quiet sm" aria-label="${m.label} entfernen" @click=${() => removal(p, `${m.label} entfernen?`, m.readings.length > 0, `/meters/${m.id}`)}>Entfernen</button>`}
   </div>`;
   const add = (water: "cold" | "warm", label: string) => html`<button class="btn quiet sm" @click=${() => p.ask({
     title: `${label} in ${r.name}`, fields: details(), confirm: "Hinzufügen",
@@ -124,7 +139,7 @@ function roomEditor(p: Panel, r: Room): TemplateResult {
   })}>${icon("plus")}${label}</button>`;
   return html`<section class="card" id="room">
     <div class="head"><h2>${r.name} bearbeiten</h2>
-      <div class="row" style="flex-wrap:wrap">${meters.some((m) => m.readings.length) ? nothing : html`<button class="btn quiet sm" @click=${() => p.ask({ title: `${r.name} entfernen?`, text: "Der Raum verschwindet mit seinen Zählern.", fields: [], confirm: "Entfernen", submit: async () => { await p.act("DELETE", `/rooms/${r.id}`); p.room = null; } })}>Raum entfernen</button>`}
+      <div class="row" style="flex-wrap:wrap">
       <button class="btn quiet sm" @click=${() => p.ask({ title: "Raum umbenennen", fields: [{ name: "name", label: "Name", value: r.name }], submit: (v) => p.act("PUT", `/rooms/${r.id}`, { ...r, name: v.name }) })}>Umbenennen</button></div></div>
     <div class="list">${meters.length ? meters.map(meter) : html`<p class="muted">Noch kein Zähler</p>`}</div>
     <div class="row end">${add("cold", "Kaltwasserzähler")}${add("warm", "Warmwasserzähler")}<span class="grow"></span><button class="btn" @click=${() => (p.room = null)}>Fertig</button></div>
@@ -138,11 +153,14 @@ export function rooms(p: Panel): TemplateResult {
       const meters = s.meters.filter((m) => m.room_id === r.id);
       const count = (w: string) => meters.filter((m) => m.water === w).length;
       const show = (w: string, label: string) => (count(w) ? html`<span class="dot ${w}"></span><span style="margin-right:6px">${count(w) > 1 ? `${count(w)} × ` : ""}${label}</span>` : nothing);
-      return html`<div class="row"><div class="grow"><div class="num" style="white-space:normal">${r.name}</div><div class="row small muted" style="gap:6px">
-        ${show("cold", "Kalt")}${show("warm", "Warm")}${meters.length ? nothing : "Noch kein Zähler"}</div></div>
-        <button class="btn quiet sm" aria-label="${r.name} bearbeiten" @click=${() => p.editRoom(r.id)}>Bearbeiten</button></div>`;
+      return html`<div class="row" style="flex-wrap:wrap"><div class="grow" style="min-width:120px"><div class="num" style="white-space:normal">${r.name}</div><div class="row small muted" style="gap:6px;flex-wrap:wrap">
+        ${r.retired ? "Wird nach der nächsten Abrechnung entfernt" : html`${show("cold", "Kalt")}${show("warm", "Warm")}${meters.length ? nothing : "Noch kein Zähler"}`}</div></div>
+        ${r.retired
+          ? html`<button class="btn quiet sm" aria-label="${r.name} doch behalten" @click=${() => p.run(() => p.act("POST", `/rooms/${r.id}/keep`))}>Doch behalten</button>`
+          : html`<button class="btn quiet sm" aria-label="${r.name} bearbeiten" @click=${() => p.editRoom(r.id)}>Bearbeiten</button>
+            <button class="btn quiet sm" aria-label="${r.name} entfernen" @click=${() => removeRoom(p, r)}>Entfernen</button>`}</div>`;
     })}${s.rooms.some((r) => r.party === party) ? nothing : html`<p class="muted">Noch kein Raum</p>`}</div></section>`;
-  const edited = s.rooms.find((r) => r.id === p.room);
+  const edited = s.rooms.find((r) => r.id === p.room && !r.retired);
   return html`
     <div class="row end"><button class="btn" @click=${() => p.ask({
       title: "Raum hinzufügen",

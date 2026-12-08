@@ -218,7 +218,7 @@ async fn tenant_reaches_nothing_of_the_landlord(pool: PgPool) {
     let meters = b.ready().await;
     for (method, path) in [
         ("POST", "/setup"), ("PUT", "/settings"), ("PUT", "/tenancy"), ("POST", "/tenancy"), ("PUT", "/period"),
-        ("POST", "/rooms"), ("PUT", "/rooms/1"), ("DELETE", "/rooms/1"), ("POST", "/rooms/1/meters"), ("PUT", "/meters/1"),
+        ("POST", "/rooms"), ("PUT", "/rooms/1"), ("DELETE", "/rooms/1"), ("POST", "/rooms/1/keep"), ("POST", "/rooms/1/meters"), ("PUT", "/meters/1"),
         ("DELETE", "/meters/1"), ("POST", "/meters/1/swap"), ("POST", "/costs"), ("PUT", "/costs/1"), ("DELETE", "/costs/1"),
         ("POST", "/corrections"), ("DELETE", "/corrections/1"), ("PUT", "/down-payments"), ("POST", "/holds/1"),
         ("POST", "/energy"), ("GET", "/entities"), ("PUT", "/entities"), ("POST", "/bill"), ("GET", "/bill/draft"),
@@ -495,19 +495,53 @@ async fn rooms_have_any_number_of_meters(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn billed_rooms_can_be_removed(pool: PgPool) {
+async fn rooms_are_removed_after_one_last_bill(pool: PgPool) {
+    let b = Bench::new(pool).await;
+    b.ready().await;
+    let before = b.state(Role::Landlord).await;
+    let room = before["meters"][0]["room_id"].clone();
+    let total = before["preview"]["figures"]["total"].clone();
+    b.ok("DELETE", &format!("/rooms/{room}"), json!({})).await;
+    let state = b.state(Role::Landlord).await;
+    assert_eq!((&state["rooms"][0]["retired"], &state["preview"]["figures"]["total"]), (&json!(true), &total));
+    // changed my mind, and back again
+    b.ok("POST", &format!("/rooms/{room}/keep"), json!({})).await;
+    let state = b.state(Role::Landlord).await;
+    assert!(state["meters"].as_array().unwrap().iter().all(|m| m["retired"] == false) && state["rooms"][0]["retired"] == false);
+    b.ok("DELETE", &format!("/rooms/{room}"), json!({})).await;
+
+    b.ok("POST", "/bill", b.bill().await).await;
+    let state = b.state(Role::Landlord).await;
+    assert_eq!(state["bills"][0]["figures"]["total"], total);
+    assert_eq!((state["rooms"].as_array().unwrap().len(), state["meters"].as_array().unwrap().len()), (1, 2));
+}
+
+#[sqlx::test]
+async fn rooms_are_removed_at_once(pool: PgPool) {
     let b = Bench::new(pool).await;
     let m = b.ready().await;
-    let room = b.state(Role::Landlord).await["meters"][0]["room_id"].clone();
-    let path = format!("/rooms/{room}");
-    assert_eq!(b.call(Role::Landlord, "DELETE", &path, json!({})).await.0, 409);
-    for meter in &m[..2] {
-        b.ok("DELETE", &format!("/meters/{meter}"), json!({})).await;
-    }
+    // in an old bill, so it must stay there
     b.ok("POST", "/bill", b.bill().await).await;
-    b.ok("DELETE", &path, json!({})).await;
+    let state = b.state(Role::Landlord).await;
+    let room = state["meters"][0]["room_id"].clone();
+    let bill = state["bills"][0].clone();
+    b.ok("DELETE", &format!("/rooms/{room}?now=true"), json!({})).await;
     let state = b.state(Role::Landlord).await;
     assert_eq!((state["rooms"].as_array().unwrap().len(), state["meters"].as_array().unwrap().len()), (1, 2));
+    assert_eq!(state["bills"][0], bill);
+    let kept: i64 = sqlx::query_scalar("select count(*) from reading where meter_id = $1").bind(m[0] as i32).fetch_one(&b.pool).await.unwrap();
+    assert!(kept > 0);
+    assert_eq!(b.call(Role::Landlord, "DELETE", &format!("/rooms/{room}?now=true"), json!({})).await.0, 404);
+
+    // never billed: gone for good, readings included
+    let room = b.ok("POST", "/rooms", json!({ "name": "Irrtum", "party": "landlord" })).await["id"].clone();
+    let meter = b.state(Role::Landlord).await["meters"].as_array().unwrap().iter().find(|x| x["room_id"] == room).unwrap()["id"].as_i64().unwrap();
+    assert_eq!(b.read(Role::Landlord, meter, "start", "5").await.0, 200);
+    b.ok("DELETE", &format!("/meters/{meter}?now=true"), json!({})).await;
+    assert!(b.state(Role::Landlord).await["meters"].as_array().unwrap().iter().all(|x| x["id"] != meter));
+    b.ok("DELETE", &format!("/rooms/{room}?now=true"), json!({})).await;
+    let left: i64 = sqlx::query_scalar("select count(*) from room where name = 'Irrtum'").fetch_one(&b.pool).await.unwrap();
+    assert_eq!(left, 0);
 }
 
 #[sqlx::test]

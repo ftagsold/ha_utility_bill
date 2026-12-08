@@ -32,6 +32,7 @@ pub fn router() -> Router<Context> {
         .route("/period", put(edit_period))
         .route("/rooms", post(add_room))
         .route("/rooms/{id}", put(edit_room).delete(delete_room))
+        .route("/rooms/{id}/keep", post(keep_room))
         .route("/rooms/{id}/meters", post(add_meter))
         .route("/meters/{id}", put(edit_meter).delete(delete_meter))
         .route("/meters/{id}/swap", post(swap_meter))
@@ -296,23 +297,50 @@ async fn edit_room(State(c): State<Context>, Path(id): Path<i32>, Json(f): Json<
         .execute(&c.app.pool).await?)
 }
 
-/// Meters without readings go along. Billed ones keep the room in the database, out of sight.
-async fn delete_room(State(c): State<Context>, Path(id): Path<i32>) -> Done {
+#[derive(Deserialize)]
+struct Removal {
+    /// Without billing what was used in this period.
+    #[serde(default)]
+    now: bool,
+}
+
+/// Takes meters away at once. Those of old bills stay in the database, out of sight.
+async fn drop_meters(db: &mut PgConnection, meters: &[i32]) -> Result<()> {
+    sqlx::query(
+        "delete from meter where id = any($1) and not exists(
+           select 1 from reading r join period p on p.id = r.period_id where r.meter_id = meter.id and p.closed)",
+    ).bind(meters).execute(&mut *db).await?;
+    sqlx::query("update meter set hidden = true where id = any($1)").bind(meters).execute(db).await?;
+    Ok(())
+}
+
+/// A room with readings is billed one last time, unless it should go at once.
+async fn delete_room(State(c): State<Context>, Path(id): Path<i32>, Query(removal): Query<Removal>) -> Done {
     let mut tx = c.app.pool.begin().await?;
     sqlx::query("select 1 from period where not closed for update").execute(&mut *tx).await?;
-    let used: bool = sqlx::query_scalar(
-        "select exists(select 1 from reading r join meter m on m.id = r.meter_id where m.room_id = $1 and not m.hidden)",
-    ).bind(id).fetch_one(&mut *tx).await?;
-    if used {
-        return Err(conflict("Bitte zuerst die Zähler dieses Raums entfernen. Abgelesene Zähler werden noch einmal abgerechnet."));
-    }
-    sqlx::query("delete from meter where room_id = $1 and not hidden").bind(id).execute(&mut *tx).await?;
-    let billed: bool = sqlx::query_scalar("select exists(select 1 from meter where room_id = $1)").bind(id).fetch_one(&mut *tx).await?;
-    let result = if billed {
-        sqlx::query("update room set hidden = true where id = $1").bind(id).execute(&mut *tx).await?
+    let meters: Vec<(i32, bool)> = sqlx::query_as(
+        "select id, exists(select 1 from reading where meter_id = meter.id) from meter where room_id = $1 and not hidden",
+    ).bind(id).fetch_all(&mut *tx).await?;
+    let result = if !removal.now && meters.iter().any(|m| m.1) {
+        let unread: Vec<i32> = meters.iter().filter(|m| !m.1).map(|m| m.0).collect();
+        drop_meters(&mut tx, &unread).await?;
+        sqlx::query("update meter set retired = true where room_id = $1 and not hidden").bind(id).execute(&mut *tx).await?;
+        sqlx::query("update room set retired = true where id = $1 and not hidden").bind(id).execute(&mut *tx).await?
     } else {
-        sqlx::query("delete from room where id = $1").bind(id).execute(&mut *tx).await?
+        drop_meters(&mut tx, &meters.iter().map(|m| m.0).collect::<Vec<_>>()).await?;
+        let billed: bool = sqlx::query_scalar("select exists(select 1 from meter where room_id = $1)").bind(id).fetch_one(&mut *tx).await?;
+        let query = if billed { "update room set hidden = true where id = $1 and not hidden" } else { "delete from room where id = $1" };
+        sqlx::query(query).bind(id).execute(&mut *tx).await?
     };
+    tx.commit().await?;
+    changed(result)
+}
+
+async fn keep_room(State(c): State<Context>, Path(id): Path<i32>) -> Done {
+    let mut tx = c.app.pool.begin().await?;
+    sqlx::query("select 1 from period where not closed for update").execute(&mut *tx).await?;
+    sqlx::query("update meter set retired = false where room_id = $1 and not hidden").bind(id).execute(&mut *tx).await?;
+    let result = sqlx::query("update room set retired = false where id = $1 and not hidden").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
     changed(result)
 }
@@ -340,11 +368,16 @@ async fn edit_meter(State(c): State<Context>, Path(id): Path<i32>, Json(f): Json
         .execute(&c.app.pool).await?)
 }
 
-/// A meter with readings is billed one last time, one without simply disappears.
-async fn delete_meter(State(c): State<Context>, Path(id): Path<i32>) -> Done {
+/// A meter with readings is billed one last time unless it should go at once, one without simply disappears.
+async fn delete_meter(State(c): State<Context>, Path(id): Path<i32>, Query(removal): Query<Removal>) -> Done {
     let mut tx = c.app.pool.begin().await?;
     sqlx::query("select 1 from period where not closed for update").execute(&mut *tx).await?;
     let used: bool = sqlx::query_scalar("select exists(select 1 from reading where meter_id = $1)").bind(id).fetch_one(&mut *tx).await?;
+    if removal.now {
+        drop_meters(&mut tx, &[id]).await?;
+        tx.commit().await?;
+        return done();
+    }
     let result = if used {
         sqlx::query("update meter set retired = not retired where id = $1 and not hidden").bind(id).execute(&mut *tx).await?
     } else {
