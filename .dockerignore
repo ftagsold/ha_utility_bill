@@ -1,0 +1,13 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!migrations
+!templates
+!fonts/*.ttf
+!models/download.sh
+!panel/package.json
+!panel/package-lock.json
+!panel/tsconfig.json
+!panel/vite.config.js
+!panel/src

@@ -1,4 +1,4 @@
-//! Electricity meters, pushed by Home Assistant every few minutes.
+//! Electricity meters, pushed by Home Assistant every minute.
 
 use crate::{App, db::{self, Entities}, error::{Result, invalid, not_found}};
 use rust_decimal::Decimal;

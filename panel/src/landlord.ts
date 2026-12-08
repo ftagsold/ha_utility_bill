@@ -29,7 +29,7 @@ export const setup = (p: Panel): TemplateResult => html`<section class="card cen
 
 // ---- overview ----
 
-/** Home Assistant reports every few minutes, a day without news needs a look. */
+/** Home Assistant reports every minute, a day without news needs a look. */
 const isSilent = (seen: string) => Date.now() - Date.parse(seen) > 24 * 3600_000;
 
 export function overview(p: Panel): TemplateResult {

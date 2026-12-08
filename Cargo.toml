@@ -3,6 +3,7 @@ name = "ha-utility-bill"
 version = "0.1.0"
 edition = "2024"
 description = "Utility billing for tenants, shown inside Home Assistant"
+license = "MIT"
 publish = false
 
 [dependencies]

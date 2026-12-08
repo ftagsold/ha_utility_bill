@@ -74,7 +74,7 @@ export class Panel extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
-    this.timer = window.setInterval(() => this.refresh(), 60_000);
+    this.timer = window.setInterval(() => this.refresh(), 30_000);
     document.addEventListener("visibilitychange", this.refresh);
     if (this.hass) void this.load();
   }
