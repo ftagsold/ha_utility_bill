@@ -51,6 +51,9 @@ export function comparison(bill: Bill, previous: string): TemplateResult {
   </section>`;
 }
 
+/** Fits above a narrow bar. */
+const short = (value: number) => (value >= 1000 ? `${number(value / 1000, 1)}k` : number(value));
+
 export function heatingChart(monthly: Record<string, string>): TemplateResult | typeof nothing {
   const entries = Object.entries(monthly).sort(([a], [b]) => a.localeCompare(b));
   const top = Math.max(...entries.map(([, v]) => Number(v)));
@@ -58,9 +61,9 @@ export function heatingChart(monthly: Record<string, string>): TemplateResult | 
   const [best, value] = entries.find(([, v]) => Number(v) === top)!;
   const summary = `Höchster Monat: ${month(best)} mit ${number(value)} kWh`;
   return html`<section class="card">
-    <h2>Heizung pro Monat</h2>
+    <h2>Heizung pro Monat <span class="muted">in kWh</span></h2>
     <div class="cols" role="img" aria-label=${summary}>
-      ${entries.map(([m, v]) => html`<span style="height:${(Number(v) / top) * 100}%" title="${month(m)}: ${number(v)} kWh"></span>`)}
+      ${entries.map(([m, v]) => html`<span title="${month(m)}: ${number(v)} kWh"><small>${short(Number(v))}</small><i style="height:calc((100% - 18px) * ${Number(v) / top})"></i></span>`)}
     </div>
     <div class="colnames" aria-hidden="true">${entries.map(([m]) => html`<span>${monthLetter(m)}</span>`)}</div>
     <p class="small muted">${summary}</p>
@@ -74,11 +77,13 @@ export function bills(list: Bill[], own: boolean, open: (bill: Bill) => void): T
   const [latest, ...older] = list;
   return html`
     <section class="card">
-      <span class="muted">${latest.label} · ${balance(latest.figures, own)}</span>
-      <span class="big">${euro(Math.abs(Number(latest.figures.balance)))}</span>
-      <div class="list small">
-        ${row(html`<span class="muted">Kosten</span>`, euro(latest.figures.total))}
-        ${row(html`<span class="muted">Vorauszahlungen</span>`, euro(latest.figures.paid))}
+      <div class="head">
+        <div><p class="muted" style="margin-bottom:8px">${latest.label} · ${balance(latest.figures, own)}</p>
+          <span class="big">${euro(Math.abs(Number(latest.figures.balance)))}</span></div>
+        <div class="list grow" style="max-width:400px;min-width:240px">
+          ${row(html`<span class="muted">Kosten</span>`, euro(latest.figures.total))}
+          ${row(html`<span class="muted">Vorauszahlungen</span>`, euro(latest.figures.paid))}
+        </div>
       </div>
       <button class="btn" @click=${() => open(latest)}>${icon("download")}PDF öffnen</button>
     </section>

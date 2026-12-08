@@ -28,7 +28,6 @@ export const style = css`
   h2 { font-size: 16px; font-weight: 500; margin: 0; }
   p { margin: 0; }
   .wrap { width: 100%; max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-  .wrap.tenant { max-width: 640px; }
   .card { background: var(--card); border-radius: var(--radius); padding: 20px; box-shadow: var(--ha-card-box-shadow, 0 1px 3px rgba(0, 0, 0, 0.08)); display: flex; flex-direction: column; gap: 14px; min-width: 0; }
   .muted { color: var(--muted); }
   .small { font-size: 13px; }
@@ -72,21 +71,34 @@ export const style = css`
   .field :is(input, select, textarea) { min-height: 48px; width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 0 14px; background: var(--card); color: var(--ink); color-scheme: var(--ub-scheme, light); font: 500 16px/1.4 inherit; font-family: inherit; font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; }
   .field textarea { padding: 12px 14px; resize: vertical; }
   .field input.value { font-size: 32px; font-weight: 700; min-height: 68px; }
-  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); gap: 16px; align-items: start; }
-  .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 16px; }
+  /* rows without gaps: equal heights, and a card that is alone in its row takes all of it */
+  .grid2, .grid3 { display: flex; flex-wrap: wrap; align-items: stretch; gap: 16px; }
+  .grid2 > * { flex: 1 1 min(400px, 100%); }
+  .grid3 > * { flex: 1 1 min(220px, 100%); }
+  .stack > :last-child { flex: 1; }
+  /* what a taller neighbour leaves over goes into the rows */
+  .card > .list { flex: 1; }
+  .card > .list > * { flex: 1 0 auto; }
+  .card > .btn:last-child { margin-top: auto; }
   .stack { display: flex; flex-direction: column; gap: 16px; }
   .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
+  .head > .grow { flex: 1 1 220px; }
   .pair { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
   .pair span { height: 9px; border-radius: 0 4px 4px 0; display: block; }
-  .cols { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; align-items: end; height: 110px; border-bottom: 1px solid var(--line); }
-  .cols > * { background: var(--heat); border-radius: 4px 4px 0 0; }
-  .colnames { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; text-align: center; font-size: 11px; color: var(--muted); }
+  .cols { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; flex: 1; min-height: 140px; border-bottom: 1px solid var(--line); }
+  .cols > * { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; min-height: 0; }
+  .cols small { font-size: 11px; line-height: 18px; color: var(--muted); white-space: nowrap; letter-spacing: -0.02em; }
+  .cols i { width: 100%; background: var(--heat); border-radius: 4px 4px 0 0; }
+  .colnames { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; text-align: center; font-size: 11px; color: var(--muted); }
   .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-size: 14px; }
   th { text-align: left; font-size: 12px; font-weight: 500; color: var(--muted); padding: 0 12px 8px 0; white-space: nowrap; }
   td { padding: 8px 12px 8px 0; border-top: 1px solid var(--line); }
   .r { text-align: right; }
   .ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  .setting { display: flex; flex-wrap: wrap; gap: 12px 32px; }
+  .setting > :first-child { flex: 1 1 260px; }
+  .setting > :last-child { flex: 2 1 min(420px, 100%); min-width: 0; display: flex; flex-direction: column; gap: 12px; justify-content: center; }
   .photo { width: 100%; max-height: 60vh; object-fit: contain; border-radius: 16px; background: #1b1b1b; }
   dialog { border: 0; border-radius: var(--radius); padding: 0; width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); background: var(--card); color: var(--ink); }
   dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
@@ -94,6 +106,6 @@ export const style = css`
   @media (min-width: 768px) {
     :host { padding: 32px 40px; }
     .wrap { gap: 24px; }
-    .grid2, .wrap > .stack { gap: 24px; }
+    .grid2, .grid3, .stack { gap: 24px; }
   }
 `;

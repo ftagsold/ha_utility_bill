@@ -37,7 +37,7 @@ export class ReadingView extends LitElement {
   static properties = {
     meter: { attribute: false }, kind: {}, progress: {}, api: { attribute: false }, open: { type: Boolean },
     photo: { state: true }, frame: { state: true }, value: { state: true }, guess: { state: true }, high: { state: true },
-    looking: { state: true }, saving: { state: true }, error: { state: true }, stored: { state: true }, storedError: { state: true }, redo: { state: true },
+    looking: { state: true }, live: { state: true }, cameras: { state: true }, saving: { state: true }, error: { state: true }, stored: { state: true }, storedError: { state: true }, redo: { state: true },
   };
   declare meter: Meter;
   declare kind: "start" | "end";
@@ -57,6 +57,12 @@ export class ReadingView extends LitElement {
   declare storedError: string;
   declare redo: boolean;
 
+  /** Picture of the webcam is on screen. */
+  declare live: boolean;
+  declare cameras: string[];
+
+  private stream: MediaStream | null = null;
+  private opening = 0;
   private canvas: HTMLCanvasElement | null = null;
   private typed = false;
   private attempt = 0;
@@ -65,6 +71,7 @@ export class ReadingView extends LitElement {
 
   constructor() {
     super();
+    this.cameras = [];
     this.reset();
     this.redo = false;
   }
@@ -72,6 +79,7 @@ export class ReadingView extends LitElement {
   private reset() {
     if (this.photo) URL.revokeObjectURL(this.photo);
     clearTimeout(this.timer);
+    this.stopCamera();
     this.attempt++;
     this.photo = null;
     this.frame = { x: 0.15, y: 0.43, w: 0.7, h: 0.14 };
@@ -120,16 +128,103 @@ export class ReadingView extends LitElement {
     input.value = "";
     if (!file) return;
     try {
-      const canvas = await load(file);
-      const blob = await jpeg(canvas);
-      this.reset();
-      this.canvas = canvas;
-      this.photo = URL.createObjectURL(blob);
-      await this.updateComplete;
-      this.preview();
+      await this.use(await load(file));
     } catch (e) {
       this.error = (e as Error).message;
     }
+  }
+
+  private async use(canvas: HTMLCanvasElement) {
+    const blob = await jpeg(canvas);
+    this.reset();
+    this.canvas = canvas;
+    this.photo = URL.createObjectURL(blob);
+    await this.updateComplete;
+    this.preview();
+  }
+
+  // ---- webcam ----
+
+  /** Phones have a better camera app of their own, computers use the webcam if there is one. */
+  private async shoot() {
+    this.error = "";
+    const media = navigator.mediaDevices;
+    if (!media?.getUserMedia || matchMedia("(pointer: coarse)").matches) return this.choose("#camera");
+    const found = await media.enumerateDevices().catch(() => []);
+    if (!found.some((d) => d.kind === "videoinput")) return this.choose("#camera");
+    await this.openCamera();
+  }
+
+  private async openCamera(device?: string) {
+    this.stopCamera();
+    const opening = ++this.opening;
+    this.live = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { width: { ideal: 2560 }, height: { ideal: 1440 }, ...(device ? { deviceId: { exact: device } } : { facingMode: "environment" }) },
+      });
+      // left or switched in the meantime
+      if (opening !== this.opening || !this.isConnected) return stream.getTracks().forEach((t) => t.stop());
+      this.stream = stream;
+      const track = stream.getVideoTracks()[0];
+      track.addEventListener("ended", () => {
+        if (this.stream !== stream) return;
+        this.stopCamera();
+        this.error = "Die Kamera wurde getrennt.";
+      });
+      // the list is complete only once the user has agreed
+      const all = await navigator.mediaDevices.enumerateDevices();
+      if (opening !== this.opening) return;
+      this.cameras = all.filter((d) => d.kind === "videoinput").map((d) => d.deviceId);
+      await this.updateComplete;
+      const video = this.renderRoot.querySelector("video");
+      if (video) video.srcObject = stream;
+    } catch (e) {
+      if (opening !== this.opening) return;
+      this.stopCamera();
+      this.error = (e as Error).name === "NotAllowedError"
+        ? "Der Browser darf die Kamera nicht benutzen. Bitte erlauben oder ein vorhandenes Foto wählen."
+        : "Die Kamera lässt sich nicht starten. Bitte ein vorhandenes Foto wählen.";
+    }
+  }
+
+  private stopCamera() {
+    this.opening++;
+    this.stream?.getTracks().forEach((t) => t.stop());
+    this.stream = null;
+    this.live = false;
+  }
+
+  private switchCamera() {
+    const current = this.stream?.getVideoTracks()[0]?.getSettings().deviceId ?? "";
+    const next = this.cameras[(this.cameras.indexOf(current) + 1) % this.cameras.length];
+    void this.openCamera(next);
+  }
+
+  private async snap() {
+    const video = this.renderRoot.querySelector("video");
+    if (!video?.videoWidth) return;
+    const scale = Math.min(1, LONGEST / Math.max(video.videoWidth, video.videoHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
+    try {
+      await this.use(canvas);
+    } catch (e) {
+      this.error = (e as Error).message;
+    }
+  }
+
+  private webcam() {
+    return html`
+      <video class="photo" autoplay playsinline muted></video>
+      <button class="btn lg" @click=${this.snap}>${icon("camera")}Auslösen</button>
+      <div class="row">
+        <button class="btn quiet grow" @click=${this.stopCamera}>Abbrechen</button>
+        ${this.cameras.length > 1 ? html`<button class="btn quiet grow" @click=${this.switchCamera}>${icon("turn")}Andere Kamera</button>` : nothing}
+      </div>`;
   }
 
   /** A quarter turn, for meters that are mounted sideways. */
@@ -310,7 +405,7 @@ export class ReadingView extends LitElement {
           <div class="row small muted" style="gap:6px"><span class="dot ${this.meter.water}"></span>${this.meter.label}, ${this.kind === "start" ? "Anfangsstand" : "Endstand"}</div></div>
         <span class="small muted">${this.progress}</span>
       </div>
-      ${this.photo ? this.editor() : existing && !this.redo ? this.saved(existing) : this.empty()}`;
+      ${this.live ? this.webcam() : this.photo ? this.editor() : existing && !this.redo ? this.saved(existing) : this.empty()}`;
   }
 
   private empty() {
@@ -320,7 +415,7 @@ export class ReadingView extends LitElement {
       <p class="muted">Möglichst gerade und nah, damit alle Ziffern gut zu sehen sind.</p>
       ${this.error ? html`<p class="bad" role="alert">${this.error}</p>` : nothing}
     </section>
-    <button class="btn lg" @click=${() => this.choose("#camera")}>${icon("camera")}Foto aufnehmen</button>
+    <button class="btn lg" @click=${this.shoot}>${icon("camera")}Foto aufnehmen</button>
     <button class="btn quiet" @click=${() => this.choose("#gallery")}>Vorhandenes Foto wählen</button>`;
   }
 
@@ -366,7 +461,7 @@ export class ReadingView extends LitElement {
         ${this.error ? html`<p class="bad" role="alert">${this.error}</p>` : nothing}
       </section>
       <button class="btn lg" ?disabled=${this.saving || this.parsed === null || !!problem} @click=${this.save}>${this.saving ? "Wird gespeichert …" : "Stimmt, speichern"}</button>
-      <button class="btn quiet" ?disabled=${this.saving} @click=${() => this.choose("#camera")}>Neues Foto</button>`;
+      <button class="btn quiet" ?disabled=${this.saving} @click=${this.shoot}>Neues Foto</button>`;
   }
 
   updated() {
@@ -374,7 +469,7 @@ export class ReadingView extends LitElement {
   }
 
   static styles = [style, css`
-    :host { padding: 0; min-height: 0; background: none; display: flex; flex-direction: column; gap: 16px; }
+    :host { padding: 0; min-height: 0; background: none; width: 100%; max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
     .stage { position: relative; align-self: center; border-radius: 16px; overflow: hidden; user-select: none; -webkit-user-select: none; }
     .stage img { display: block; width: 100%; height: 100%; -webkit-touch-callout: none; pointer-events: none; }
     .frame { position: absolute; border: 3px solid var(--accent); border-radius: 8px; box-shadow: 0 0 0 4000px rgba(0, 0, 0, 0.45); cursor: move; touch-action: none; }

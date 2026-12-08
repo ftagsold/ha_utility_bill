@@ -1,7 +1,7 @@
 // Tabs of the landlord.
 
 import { html, nothing, type TemplateResult } from "lit";
-import { amount, date, euro, firstOfMonth, kwh, month, number, parse, plain, todo, entityName, entityValue, isMeter, isPrice, likelyPrice, type Cost, type Entities, type Source, type Meter, type Room } from "./lib";
+import { amount, date, euro, firstOfMonth, kwh, month, number, parse, plain, snapToMonth, todo, entityName, entityValue, isMeter, isPrice, likelyPrice, type Cost, type Entities, type Source, type Meter, type Room } from "./lib";
 import type { Field, Panel } from "./panel";
 import { balance, heatingChart, icon, row } from "./ui";
 
@@ -43,6 +43,13 @@ export function overview(p: Panel): TemplateResult {
   const steps = s.meters.length * 2 + 1 + s.costs.length;
   const unset = s.missing.some((m) => m.endsWith("in den Einstellungen"));
   const mine = s.meters.filter((m) => m.party === "landlord" && todo(m, open));
+  const chart = heatingChart(s.energy.monthly);
+  const state = html`<section class="card"><h2>Stand</h2><div class="list">
+        ${row("Zähler der Mieter", done("tenant"))}
+        ${row("Eigene Zähler", done("landlord"))}
+        ${row("Feste Kosten", `${s.costs.filter((c) => c.amount !== null).length} von ${s.costs.length}`)}
+        ${row("Wasserrechnung", s.period!.water_invoice === null || s.period!.water_invoice === undefined ? html`<span class="tag todo">Fehlt noch</span>` : euro(s.period!.water_invoice))}
+      </div></section>`;
   return html`
     <section class="card">
       <div class="head"><div class="grow">
@@ -71,12 +78,7 @@ export function overview(p: Panel): TemplateResult {
         const tenant = m.endsWith(" (Mieter)");
         return html`<div class="row"><span class="grow">${m.replace(/ \((Mieter|Vermieter)\)$/, "")}</span><span class="tag ${tenant ? "" : "todo"}">${tenant ? "Mieter" : "Sie"}</span></div>`;
       })}</div></section>` : nothing}
-      <section class="card"><h2>Stand</h2><div class="list">
-        ${row("Zähler der Mieter", done("tenant"))}
-        ${row("Eigene Zähler", done("landlord"))}
-        ${row("Feste Kosten", `${s.costs.filter((c) => c.amount !== null).length} von ${s.costs.length}`)}
-        ${row("Wasserrechnung", s.period!.water_invoice === null || s.period!.water_invoice === undefined ? html`<span class="tag todo">Fehlt noch</span>` : euro(s.period!.water_invoice))}
-      </div></section>
+      ${count ? html`<div class="stack">${state}${chart}</div>` : html`${state}${chart}`}
     </div>
     <div class="grid3">
       <section class="card"><span class="muted">Heizung</span><span class="mid">${kwh(s.energy.heating.kwh)}</span><span class="small muted">${euro(s.energy.heating.cost)}</span></section>
@@ -84,8 +86,7 @@ export function overview(p: Panel): TemplateResult {
       ${s.energy.household ? html`<section class="card"><span class="muted">Haushaltsstrom der Mieter</span><span class="mid">${kwh(s.energy.household.kwh)}</span><span class="small muted">${euro(s.energy.household.cost)}</span></section>` : nothing}
       ${s.settings.entities.landlord.length ? html`<section class="card"><span class="muted">Eigener Strom</span><span class="mid">${kwh(s.energy.landlord?.kwh ?? 0)}</span></section>` : nothing}
       <section class="card"><span class="muted">Vorauszahlung der Mieter</span><span class="mid">${euro(s.down_payment.current)}</span><span class="small muted">${euro(s.energy.paid_so_far)} in diesem Zeitraum</span></section>
-    </div>
-    ${heatingChart(s.energy.monthly)}`;
+    </div>`;
 }
 
 // ---- rooms ----
@@ -194,11 +195,11 @@ export function costs(p: Panel): TemplateResult {
       </section>
       <section class="card">
         <h2>Vorauszahlung der Mieter</h2>
-        <form class="row" style="align-items:end;flex-wrap:wrap" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/down-payments", { amount: money(v("amount")), month: `${v("month")}-01` }))}>
+        <form class="row" style="align-items:end;flex-wrap:wrap" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/down-payments", { amount: money(v("amount")), month: `${v("from").slice(0, 8)}01` }))}>
           <label class="field grow" style="min-width:110px">Monatlich<input name="amount" inputmode="decimal" .value=${amount(s.down_payment.current)}></label>
-          <label class="field grow" style="min-width:150px">Gilt ab<input name="month" type="month" required placeholder="JJJJ-MM" pattern="[0-9]{4}-[0-9]{2}" .value=${firstOfMonth(s.today, 1).slice(0, 7)}></label>
+          <label class="field grow" style="min-width:150px">Gilt ab<input name="from" type="date" required min=${firstOfMonth(period.start_on, 0)} .value=${firstOfMonth(s.today, 1)} @change=${snapToMonth}></label>
           <button class="btn quiet">Speichern</button></form>
-        <div class="list small">${payments.slice(0, 4).map((x) => row(html`<span class="muted">Ab ${month(x.from)}</span>`, euro(x.amount)))}</div>
+        <div class="list small">${payments.slice(0, 2).map((x) => row(html`<span class="muted">Ab ${month(x.from)}</span>`, euro(x.amount)))}</div>
       </section>
     </div>
     <section class="card">
@@ -249,7 +250,7 @@ export function settings(p: Panel): TemplateResult {
   const entity = (id: string, remove: () => unknown, label: string, seen?: string) => {
     const state = p.hass.states[id];
     const silent = seen !== undefined && isSilent(seen);
-    return html`<div class="row"><div class="grow">${entityName(state, id)}<div class="small muted">${id}</div>
+    return html`<div class="row" style="flex-wrap:wrap"><div class="grow" style="min-width:150px">${entityName(state, id)}<div class="small muted">${id}</div>
         ${silent ? html`<div class="small bad">Zuletzt gemeldet am ${date(seen.slice(0, 10))}</div>` : nothing}</div>
       <span class="num ${state ? "" : "bad"}">${entityValue(state)}</span>
       <button class="btn quiet sm" aria-label="${entityName(state, id)} ${label}" @click=${remove}>${label}</button></div>`;
@@ -258,45 +259,50 @@ export function settings(p: Panel): TemplateResult {
     title: "Strompreis", hint: "Preis pro Kilowattstunde, zum Beispiel in €/kWh oder ct/kWh.", accept: isPrice, first: likelyPrice, taken: [e.price],
     submit: (id) => save({ price: id }),
   });
-  const price = html`<section class="card">
-    <div class="row"><h2 class="grow">Strompreis</h2>${e.price ? nothing : html`<span class="tag todo">Fehlt noch</span>`}</div>
-    <p class="small muted">Gilt für jeden Verbrauch ab dem Moment, in dem sich der Preis ändert.</p>
-    ${e.price ? entity(e.price, pickPrice, "Ändern") : html`<button class="btn quiet" @click=${pickPrice}>${icon("plus")}Entität wählen</button>`}
-  </section>`;
-  const meter = ({ source, title, hint, needed }: (typeof inputs)[number]) => html`<section class="card">
-    <div class="row"><h2 class="grow">${title}</h2>${needed && !e[source].length ? html`<span class="tag todo">Fehlt noch</span>` : nothing}</div>
-    <p class="small muted">${hint}</p>
-    ${e[source].length ? html`<div class="list">${e[source].map((id) => entity(id, () => p.ask({
+  const add = (label: string, click: () => unknown) => html`<button class="btn quiet sm" style="align-self:flex-start" @click=${click}>${icon("plus")}${label}</button>`;
+  const setting = (title: string, hint: string, missing: boolean, content: unknown) => html`<div class="setting">
+    <div><div class="row"><h2>${title}</h2>${missing ? html`<span class="tag todo">Fehlt noch</span>` : nothing}</div><p class="small muted" style="margin-top:4px">${hint}</p></div>
+    <div>${content}</div></div>`;
+  const price = setting("Strompreis", "Gilt für jeden Verbrauch ab dem Moment, in dem sich der Preis ändert.", !e.price,
+    e.price ? entity(e.price, pickPrice, "Ändern") : add("Entität wählen", pickPrice));
+  const meter = ({ source, title, hint, needed }: (typeof inputs)[number]) => setting(title, hint, needed && !e[source].length, html`
+    ${e[source].map((id) => entity(id, () => p.ask({
       title: `${entityName(p.hass.states[id], id)} entfernen?`,
       text: "Der bisherige Verbrauch bleibt in der Abrechnung. Neuer Verbrauch wird nicht mehr gezählt.",
       fields: [], confirm: "Entfernen", submit: () => save({ [source]: e[source].filter((x) => x !== id) }),
-    }), "Entfernen", s.seen.find((x) => x.source === source && x.entity === id)?.seen))}</div>` : nothing}
-    <button class="btn quiet" @click=${() => p.choose({
+    }), "Entfernen", s.seen.find((x) => x.source === source && x.entity === id)?.seen))}
+    ${add(e[source].length ? "Weiterer Zähler" : "Entität wählen", () => p.choose({
       title, hint: "Stromzähler, der immer weiter zählt. Gezählt wird ab jetzt. Mehrere Zähler werden addiert.", accept: isMeter,
       taken: inputs.flatMap((i) => e[i.source]),
       submit: (id) => save({ [source]: [...e[source], id] }),
-    })}>${icon("plus")}${e[source].length ? "Weiterer Zähler" : "Entität wählen"}</button>
-  </section>`;
+    }))}`);
   const l = s.settings.landlord;
-  return html`<div class="grid2">${price}${inputs.map(meter)}
-      <section class="card"><h2>Anschrift und Konto</h2><div class="list">
-        <div class="row"><div class="grow">${l.name || "Noch nicht eingetragen"}<div class="small muted">Absender und Bankverbindung</div></div>
-          <button class="btn quiet sm" @click=${() => p.ask({
-            title: "Absender und Bankverbindung",
-            fields: [{ name: "name", label: "Name", value: l.name }, { name: "lines", label: "Anschrift", type: "lines", value: l.lines.join("\n") }, { name: "iban", label: "IBAN", value: l.iban }],
-            submit: (v) => p.act("PUT", "/settings", { landlord: { name: v.name, lines: lines(v.lines), iban: v.iban } }),
-          })}>Bearbeiten</button></div>
-        ${s.tenancy ? html`<div class="row"><div class="grow">${s.tenancy.name}<div class="small muted">Mieter</div></div>
-          <button class="btn quiet sm" @click=${() => p.ask({ title: "Mieter", fields: tenancyFields(s.tenancy), submit: (v) => p.act("PUT", "/tenancy", tenancyOf(v)) })}>Bearbeiten</button></div>
-        <div class="row"><span class="grow">Neue Mieter</span>
+  const t = s.tenancy;
+  const person = (name: string, address: string[], extra: unknown) => html`<div class="grow">${name
+    ? html`<div>${name}</div><div class="small muted">${address.join(", ")}</div>${extra ? html`<div class="small muted">${extra}</div>` : nothing}`
+    : html`<span class="tag todo">Fehlt noch</span>`}</div>`;
+  return html`
+    <div class="grid2">
+      <section class="card"><h2>Vermieter</h2>
+        ${person(l.name, l.lines, l.iban ? `IBAN ${l.iban}` : "")}
+        <div class="row"><button class="btn quiet sm" @click=${() => p.ask({
+          title: "Absender und Bankverbindung",
+          fields: [{ name: "name", label: "Name", value: l.name }, { name: "lines", label: "Anschrift", type: "lines", value: l.lines.join("\n") }, { name: "iban", label: "IBAN", value: l.iban }],
+          submit: (v) => p.act("PUT", "/settings", { landlord: { name: v.name, lines: lines(v.lines), iban: v.iban } }),
+        })}>Bearbeiten</button></div>
+      </section>
+      ${t ? html`<section class="card"><h2>Mieter</h2>
+        ${person(t.name, t.lines, `Anrede: ${t.salutation}`)}
+        <div class="row" style="flex-wrap:wrap"><button class="btn quiet sm" @click=${() => p.ask({ title: "Mieter", fields: tenancyFields(t), submit: (v) => p.act("PUT", "/tenancy", tenancyOf(v)) })}>Bearbeiten</button>
           <button class="btn quiet sm" @click=${() => p.ask({
             title: "Mieterwechsel",
             text: "Geht erst, wenn die bisherigen Mieter abgerechnet sind. Die neuen Mieter sehen keine alten Abrechnungen und Fotos. Bitte auch die Zugänge zu Home Assistant ändern.",
             fields: [...tenancyFields(), { name: "down_payment", label: "Monatliche Vorauszahlung", type: "money" }],
             submit: (v) => p.act("POST", "/tenancy", { tenancy: tenancyOf(v), down_payment: v.down_payment }),
-          })}>Mieterwechsel</button></div>` : nothing}
-      </div></section>
-  </div>`;
+          })}>Mieterwechsel</button></div>
+      </section>` : nothing}
+    </div>
+    <section class="card"><div class="list">${price}${inputs.map(meter)}</div></section>`;
 }
 
 // ---- bill ----
@@ -310,15 +316,15 @@ export function bill(p: Panel): TemplateResult {
       <p class="muted">${s.preview?.error ?? (s.missing.length === 1 ? "Eine Angabe fehlt noch." : `${s.missing.length} Angaben fehlen noch.`)}</p>
       <button class="btn" @click=${() => p.go("overview")}>Zur Übersicht</button></section>`;
   }
-  const defaults = { amount: amount(s.preview!.suggestion), month: firstOfMonth(s.today, 1).slice(0, 7) };
+  const defaults = { amount: amount(s.preview!.suggestion), from: firstOfMonth(s.today, 1) };
   const values = () => {
     const form = p.renderRoot.querySelector<HTMLFormElement>("#payment")!;
     const data = new FormData(form);
     const amount = parse(String(data.get("amount")));
-    const from = String(data.get("month"));
+    const from = String(data.get("from"));
     if (amount === null || Number(amount) < 0) throw new Error("Bitte die neue Vorauszahlung eintragen.");
-    if (!/^\d{4}-\d{2}$/.test(from)) throw new Error("Bitte den Monat eintragen, ab dem die neue Vorauszahlung gilt.");
-    return { period: period.id, down_payment: amount, from: `${from}-01` };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) throw new Error("Bitte das Datum eintragen, ab dem die neue Vorauszahlung gilt.");
+    return { period: period.id, down_payment: amount, from: `${from.slice(0, 8)}01` };
   };
   return html`
     <section class="card"><div class="head">
@@ -337,8 +343,8 @@ export function bill(p: Panel): TemplateResult {
         <section class="card"><h2>Neue Vorauszahlung</h2>
           <form id="payment" class="row" style="flex-wrap:wrap" @submit=${(e: Event) => e.preventDefault()}>
             <label class="field grow" style="min-width:110px">Monatlich<input name="amount" inputmode="decimal" value=${defaults.amount}></label>
-            <label class="field grow" style="min-width:150px">Gilt ab<input name="month" type="month" placeholder="JJJJ-MM" value=${defaults.month}></label></form>
-          <p class="small muted">Vorschlag aus den Kosten dieses Zeitraums: ${euro(s.preview!.suggestion!)}. Bisher ${euro(s.down_payment.current)}.</p></section>
+            <label class="field grow" style="min-width:150px">Gilt ab<input name="from" type="date" required min=${defaults.from} value=${defaults.from} @change=${snapToMonth}></label></form>
+          <p class="small muted">Vorschlag aus den Kosten dieses Zeitraums: ${euro(s.preview!.suggestion!)}. Bisher ${euro(s.down_payment.current)}. Gilt immer ab Monatsanfang.</p></section>
         <section class="card"><h2>Abrechnung erstellen</h2>
           <p class="muted">${period.ended ? "Schließt diesen Zeitraum und beginnt den nächsten. Das lässt sich nicht rückgängig machen." : "Geht erst, wenn der Zeitraum zu Ende ist. Einen Entwurf gibt es schon jetzt."}</p>
           <button class="btn quiet" ?disabled=${p.busy} @click=${() => p.run(async () => {

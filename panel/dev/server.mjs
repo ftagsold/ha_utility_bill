@@ -1,5 +1,6 @@
 // Development only: stands in for Home Assistant and WebDAV.
 // node panel/dev/server.mjs <landlord.sock> <tenant.sock>   then open http://127.0.0.1:8199/?role=tenant
+import { readFileSync } from "node:fs";
 import http from "node:http";
 
 const sockets = { landlord: process.argv[2], tenant: process.argv[3] };
@@ -46,9 +47,13 @@ http.createServer((req, res) => {
       res.statusCode = files.has(req.url) ? 200 : 404;
       res.end(files.get(req.url));
     });
+  } else if (req.url.endsWith("/panel.js")) {
+    // fresh from the build, without rebuilding the service
+    res.setHeader("content-type", "text/javascript");
+    res.end(readFileSync(new URL("../dist/panel.js", import.meta.url)));
   } else if (sockets[first]) {
     const up = http.request({ socketPath: sockets[first], path: req.url.slice(first.length + 1), method: req.method, headers: { ...req.headers, "x-user": first } }, (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
     up.on("error", () => { res.statusCode = 502; res.end(); });
     req.pipe(up);
   } else { res.setHeader("content-type", "text/html"); res.end(page); }
-}).listen(8199, "127.0.0.1");
+}).listen(Number(process.env.PORT ?? 8199), "127.0.0.1");

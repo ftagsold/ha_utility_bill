@@ -162,6 +162,12 @@ export function firstOfMonth(day: string, later: number): string {
   return `${Math.floor(total / 12)}-${String((total % 12) + 1).padStart(2, "0")}-01`;
 }
 
+/** Down payments change with a month, so any chosen day becomes its first. */
+export function snapToMonth(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  if (input.value) input.value = `${input.value.slice(0, 8)}01`;
+}
+
 /** German input to the decimal text of the service. A lone dot is a decimal point only on meters. */
 export function parse(text: string, meter = false): string | null {
   let t = text.replace(/[\s€]/g, "");

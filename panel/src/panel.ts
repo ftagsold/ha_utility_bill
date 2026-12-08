@@ -375,7 +375,7 @@ export class Panel extends LitElement {
     const e = s.energy;
     const next = s.down_payment.next;
     const share = e.hot_water.share;
-    return html`
+    return html`<div class="grid2">
       <section class="card">
         <span class="muted">Ihre monatliche Vorauszahlung</span>
         <span class="big">${euro(s.down_payment.current)}</span>
@@ -397,7 +397,7 @@ export class Panel extends LitElement {
           ${e.household ? row("Haushaltsstrom", euro(e.household.cost), kwh(e.household.kwh)) : nothing}
         </div>
       </section>
-      ${heatingChart(e.monthly)}`;
+      ${heatingChart(e.monthly)}</div>`;
   }
 
   // ---- page ----
