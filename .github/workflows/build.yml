@@ -85,6 +85,24 @@ jobs:
           # Push each arch by digest; the manifest list is assembled in `merge`.
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
 
+      # an unknown user without a home, as the image is really used
+      - name: Start it once
+        run: |
+          mkdir -p /tmp/run/{landlord,tenant,pg} && chmod 777 /tmp/run/*
+          docker run -d --name db -e POSTGRES_HOST_AUTH_METHOD=trust -v /tmp/run/pg:/var/run/postgresql postgres:17
+          until docker exec db pg_isready -h 127.0.0.1; do sleep 1; done
+          docker run -d --name app --user 3990:3990 \
+            -v /tmp/run/pg:/run/postgresql -v /tmp/run/landlord:/run/utility-bill/landlord -v /tmp/run/tenant:/run/utility-bill/tenant \
+            -e 'DATABASE_URL=postgres:///postgres?host=/run/postgresql&user=postgres' \
+            -e WEBDAV_URL=http://localhost -e WEBDAV_USERNAME=x -e WEBDAV_TOKEN=x \
+            "$IMAGE@${{ steps.build.outputs.digest }}"
+          for role in landlord tenant; do
+            sudo curl -sf --retry 10 --retry-all-errors --retry-delay 1 --unix-socket /tmp/run/$role/service.sock http://x/state | grep "\"role\":\"$role\""
+            sudo curl -sf --unix-socket /tmp/run/$role/service.sock http://x/panel.js | grep -q ha-utility-bill
+          done
+          docker logs app
+          ! docker logs app 2>&1 | grep 'no ocr'
+
       - name: Export digest
         run: |
           mkdir -p "${{ runner.temp }}/digests"

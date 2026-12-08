@@ -1,0 +1,31 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Utility Billing",
+        "description": "Connect this Home Assistant with the billing service.",
+        "data": {
+          "role": "This instance belongs to",
+          "socket": "Socket of the billing service",
+          "theme": "Theme"
+        },
+        "data_description": {
+          "socket": "Path as Home Assistant sees it. Landlord and tenants have separate sockets.",
+          "theme": "Leave empty to use the theme of the user."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "The billing service does not answer on this socket.",
+      "wrong_role": "This socket belongs to the other side."
+    }
+  },
+  "selector": {
+    "role": {
+      "options": {
+        "landlord": "Landlord",
+        "tenant": "Tenants"
+      }
+    }
+  }
+}

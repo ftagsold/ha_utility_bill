@@ -17,11 +17,12 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-service-d9480f?style=flat-square&logo=rust&logoColor=white">
   <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-data-4169e1?style=flat-square&logo=postgresql&logoColor=white">
   <img alt="Local OCR" src="https://img.shields.io/badge/OCR-100%25%20local-2f9e44?style=flat-square">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-555?style=flat-square">
   <img alt="Language of the interface: German" src="https://img.shields.io/badge/interface-German-555?style=flat-square">
 </p>
 
-> [!IMPORTANT]
-> **Not installable yet.** Service, panels and PDF work. The Home Assistant component and the Docker image are still missing, see [Status](#status).
+> [!NOTE]
+> **Young project.** Please check your first bills by hand before you send them.
 
 ## What it does
 
@@ -55,7 +56,7 @@ flowchart LR
 
     L <--> S
     T <-->|"own data only"| S
-    E -->|"every 5 minutes"| S
+    E -->|"every minute"| S
     S <--> P
     S <--> W
 
@@ -144,21 +145,72 @@ The first reading of a meter has nothing to compare with: 77 % right, 7 % wrong,
 
 </details>
 
-## Status
+## Installation
 
-| Part | |
-|---|---|
-| Billing service | ✅ works |
-| Panels for landlord and tenants | ✅ work |
-| PDF, OCR, WebDAV storage | ✅ work |
-| Home Assistant component | 🚧 next |
-| Docker image | 🚧 next |
+You need a PostgreSQL database and a WebDAV folder, e.g. Nextcloud. Service and Home Assistant have to run on the same machine, because they talk through a socket. That works with Home Assistant Container and Core, not yet with Home Assistant OS.
 
-**Known limits**
+**1. Start the service**
+
+```yaml
+services:
+  utility-bill:
+    image: ghcr.io/ftagsold/ha_utility_bill
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://user:password@db/utility_bill
+      WEBDAV_URL: https://cloud.example.com/remote.php/dav/files/me/Utility%20bills
+      WEBDAV_USERNAME: me
+      WEBDAV_TOKEN: app-password
+    volumes:
+      - landlord-socket:/run/utility-bill/landlord
+      - tenant-socket:/run/utility-bill/tenant
+
+  homeassistant:
+    # your existing settings, plus:
+    volumes:
+      - landlord-socket:/run/utility-bill
+
+  # optional: a second Home Assistant for the tenants
+  homeassistant-tenants:
+    volumes:
+      - tenant-socket:/run/utility-bill
+
+volumes:
+  landlord-socket:
+  tenant-socket:
+```
+
+> [!WARNING]
+> Never give the tenants' instance the landlord socket. The socket alone decides who may do what.
+
+**2. Add the component**
+
+In HACS, add `https://github.com/ftagsold/ha_utility_bill` as a custom repository of type *Integration*, install **Utility Billing** and restart Home Assistant. Without HACS, copy `custom_components/utility_billing` into your configuration folder.
+
+**3. Set it up**
+
+*Settings → Devices & services → Add integration → Utility Billing*. **Nebenkosten** appears in the sidebar, everything else happens there.
+
+<details>
+<summary>Setup with YAML instead</summary>
+
+<br>
+
+```yaml
+utility_billing:
+  role: landlord          # or tenant
+  socket: /run/utility-bill/service.sock
+  theme: My theme         # optional
+```
+
+</details>
+
+## Good to know
 
 - Interface and PDF are German.
 - One rental unit.
 - Heating is billed to the tenants completely, so it has to be measured for their flat alone.
+- In the landlord's instance, only administrators see the panel.
 
 ## Configuration
 
@@ -169,8 +221,8 @@ Everything about the house is set in the panel. The service itself needs only th
 | `DATABASE_URL` | PostgreSQL, e.g. `postgres://user@localhost/utility_bill` |
 | `WEBDAV_URL` | folder for photos and PDFs |
 | `WEBDAV_USERNAME`, `WEBDAV_TOKEN` | WebDAV login |
-| `LANDLORD_SOCKET`, `TENANT_SOCKET` | paths of the two sockets |
-| `OCR_MODEL` | default `models/rec.onnx`. Without the file, readings are typed by hand |
+| `LANDLORD_SOCKET`, `TENANT_SOCKET` | paths of the two sockets, preset in the image |
+| `OCR_MODEL` | path of the OCR model, preset in the image |
 
 <details>
 <summary><b>Development</b></summary>
@@ -206,4 +258,4 @@ Then open <http://127.0.0.1:8199/?role=landlord> or <http://127.0.0.1:8199/?role
 
 ---
 
-<sub>All names and numbers in the pictures are invented. This is a tool, not legal advice: what may be billed depends on your rental agreement.</sub>
+<sub>All names and numbers in the pictures are invented. This is a tool, not legal advice: what may be billed depends on your rental agreement.<br>[MIT license](LICENSE). The fonts Roboto and Inter are under the SIL Open Font License.</sub>

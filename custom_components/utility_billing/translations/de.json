@@ -1,0 +1,31 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Nebenkosten",
+        "description": "Dieses Home Assistant mit dem Abrechnungsdienst verbinden.",
+        "data": {
+          "role": "Diese Instanz gehört",
+          "socket": "Socket des Abrechnungsdienstes",
+          "theme": "Design"
+        },
+        "data_description": {
+          "socket": "Pfad, wie Home Assistant ihn sieht. Vermieter und Mieter haben eigene Sockets.",
+          "theme": "Leer gilt das Design des Benutzers."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Der Abrechnungsdienst antwortet nicht auf diesem Socket.",
+      "wrong_role": "Dieser Socket gehört der anderen Seite."
+    }
+  },
+  "selector": {
+    "role": {
+      "options": {
+        "landlord": "dem Vermieter",
+        "tenant": "den Mietern"
+      }
+    }
+  }
+}

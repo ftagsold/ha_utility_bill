@@ -1,0 +1,13 @@
+{
+  "domain": "utility_billing",
+  "name": "Utility Billing",
+  "codeowners": ["@ftagsold"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "panel_custom"],
+  "documentation": "https://github.com/ftagsold/ha_utility_bill",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/ftagsold/ha_utility_bill/issues",
+  "single_config_entry": true,
+  "version": "0.1.0"
+}
