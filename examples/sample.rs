@@ -51,6 +51,12 @@ fn year(i: u32, household: bool) -> (Figures, Monthly) {
             fixed("2", "Gebäudeversicherung", 734.9, "Wohnfläche m²", 78, 212),
             fixed("3", "Müllabfuhr", 268.0, "Personen", 2, 5),
         ],
+        corrections: vec![],
+        pump: None,
+        pump_split: Default::default(),
+        heating_pump: None,
+        circulation_pump: None,
+        main_water: vec![],
         down_payments: vec![DownPayment { from: start, amount: n([200.0, 165.0, 225.0][i as usize]) }],
         paid_override: None,
     }).unwrap();

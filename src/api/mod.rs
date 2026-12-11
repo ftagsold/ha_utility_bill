@@ -47,7 +47,8 @@ pub fn router(app: App, role: Role) -> Router {
         .route("/readings", post(readings::add))
         .route("/ocr", post(readings::ocr))
         .route("/files/{id}", get(file))
-        .route("/bills/{id}/pdf", get(bill_pdf));
+        .route("/bills/{id}/pdf", get(bill_pdf))
+        .route("/bills/{id}/landlord", get(bill_landlord));
     if role == Role::Landlord {
         router = router.merge(landlord::router());
     }
@@ -81,7 +82,9 @@ fn download(mime: &str, name: &str, data: Vec<u8>) -> impl IntoResponse + use<> 
     (headers, data)
 }
 
-async fn load(c: &Context, id: Uuid) -> Result<(String, Vec<u8>)> {
+/// Returns the mime, the name the browser should save it under, and the bytes.
+/// The saved name is the stored path's last segment, so it carries the date prefix.
+async fn load(c: &Context, id: Uuid) -> Result<(String, String, Vec<u8>)> {
     let mut db = c.app.pool.acquire().await?;
     let (path, hash, mime, party, tenancy): (String, String, String, String, Option<i32>) =
         sqlx::query_as("select path, sha256, mime, party, tenancy_id from file where id = $1")
@@ -95,12 +98,13 @@ async fn load(c: &Context, id: Uuid) -> Result<(String, Vec<u8>)> {
         }
     }
     drop(db);
-    Ok((mime, c.app.storage.get(&path, &hash).await?))
+    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    Ok((mime, name, c.app.storage.get(&path, &hash).await?))
 }
 
 async fn file(State(c): State<Context>, Path(id): Path<Uuid>) -> Result<impl IntoResponse> {
-    let (mime, data) = load(&c, id).await?;
-    Ok(download(&mime, "Foto.jpg", data))
+    let (mime, name, data) = load(&c, id).await?;
+    Ok(download(&mime, &name, data))
 }
 
 async fn bill_pdf(State(c): State<Context>, Path(id): Path<i32>) -> Result<impl IntoResponse> {
@@ -108,6 +112,28 @@ async fn bill_pdf(State(c): State<Context>, Path(id): Path<i32>) -> Result<impl 
         .bind(id)
         .fetch_optional(&c.app.pool).await?
         .ok_or_else(not_found)?;
-    let (mime, data) = load(&c, file).await?;
-    Ok(download(&mime, "Nebenkostenabrechnung.pdf", data))
+    let (mime, name, data) = load(&c, file).await?;
+    Ok(download(&mime, &name, data))
+}
+
+async fn bill_landlord(State(c): State<Context>, Path(id): Path<i32>) -> Result<impl IntoResponse> {
+    if c.role != Role::Landlord {
+        return Err(not_found());
+    }
+    let row: Option<(Option<Uuid>, i32)> =
+        sqlx::query_as("select landlord_file_id, tenancy_id from bill where id = $1")
+            .bind(id).fetch_optional(&c.app.pool).await?;
+    let (file, tenancy_id) = row.ok_or_else(not_found)?;
+    // a copy was stored at billing time → serve it; otherwise render one now from the snapshot
+    if let Some(file) = file {
+        let (mime, name, data) = load(&c, file).await?;
+        return Ok(download(&mime, &name, data));
+    }
+    let row: (sqlx::types::Json<crate::calc::Figures>, sqlx::types::Json<crate::pdf::Monthly>) =
+        sqlx::query_as("select figures, monthly from bill where id = $1").bind(id).fetch_one(&c.app.pool).await?;
+    let (figures, monthly) = (row.0.0, row.1.0);
+    let name = format!("{}_Vermieter.pdf", crate::pdf::label(figures.input.start, figures.input.end).replace('/', "-"));
+    let mut db = c.app.pool.acquire().await?;
+    let pdf = crate::billing::landlord_report(&mut db, figures, monthly, tenancy_id, Some(id), None, c.app.today()).await?;
+    Ok(download("application/pdf", &name, pdf))
 }

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use typst_as_lib::TypstEngine;
 
 static TEMPLATE: &str = include_str!("../templates/bill.typ");
+static LANDLORD_TEMPLATE: &str = include_str!("../templates/landlord.typ");
 // Inter only fills in for the arrows that Roboto lacks
 static FONTS: [&[u8]; 4] = [
     include_bytes!("../fonts/Roboto-Regular.ttf"),
@@ -138,4 +139,137 @@ pub fn render(bill: &Bill) -> Result<Vec<u8>, String> {
         .build();
     let document = engine.compile("bill.typ").output.map_err(|e| e.to_string())?;
     typst_pdf::pdf(&document, &Default::default()).map_err(|e| format!("{e:?}"))
+}
+
+pub struct Report<'a> {
+    pub figures: &'a Figures,
+    pub monthly: &'a Monthly,
+    /// Last bill of the same tenancy, for the trend.
+    pub previous: Option<&'a (Figures, Monthly)>,
+    /// Earlier bills of any tenancy, oldest first.
+    pub history: &'a [Figures],
+    /// Landlord's own electricity, when a meter for it is set up.
+    pub own_kwh: Option<Decimal>,
+    pub landlord: &'a Landlord,
+    pub date: NaiveDate,
+}
+
+#[derive(Serialize)]
+struct Year {
+    label: String,
+    total: Decimal,
+    tenant: Decimal,
+}
+
+impl Year {
+    fn of(f: &Figures) -> Self {
+        Year {
+            label: label(f.input.start, f.input.end),
+            total: f.lines.iter().map(|l| l.total).sum(),
+            tenant: f.lines.iter().map(|l| l.share).sum(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LandlordData<'a> {
+    label: String,
+    previous_label: String,
+    date: NaiveDate,
+    landlord: &'a Landlord,
+    figures: &'a Figures,
+    previous: Option<&'a Figures>,
+    months: Vec<MonthPair>,
+    history: Vec<Year>,
+    own_kwh: Option<Decimal>,
+}
+
+/// The landlord's own overview: KPIs, own part per line against last year, the years so far and
+/// what was used. Not a bill, never sent to the tenant.
+pub fn landlord_report(r: &Report) -> Result<Vec<u8>, String> {
+    let f = r.figures;
+    let previous = r.previous.map(|(p, _)| p);
+    let data = LandlordData {
+        label: label(f.input.start, f.input.end),
+        previous_label: previous.map(|p| label(p.input.start, p.input.end)).unwrap_or_default(),
+        date: r.date,
+        landlord: r.landlord,
+        figures: f,
+        previous,
+        months: month_pairs(f, r.monthly, r.previous.map(|(_, m)| m)),
+        history: r.history.iter().chain([f]).map(Year::of).collect(),
+        own_kwh: r.own_kwh,
+    };
+    let json = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
+    let engine = TypstEngine::builder()
+        .fonts(FONTS)
+        .with_static_source_file_resolver([("landlord.typ", LANDLORD_TEMPLATE)])
+        .with_static_file_resolver([("data.json", json)])
+        .build();
+    let document = engine.compile("landlord.typ").output.map_err(|e| e.to_string())?;
+    typst_pdf::pdf(&document, &Default::default()).map_err(|e| format!("{e:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calc::{calculate, tests::sample};
+    use rust_decimal::dec;
+
+    #[test]
+    fn landlord_report_renders_with_and_without_history() {
+        let figures = calculate(sample()).unwrap();
+        let monthly: Monthly = [(NaiveDate::from_ymd_opt(2027, 3, 1).unwrap(), dec!(400)), (NaiveDate::from_ymd_opt(2027, 4, 1).unwrap(), dec!(300))].into();
+        let landlord = Landlord { name: "Test".into(), ..Default::default() };
+        let lone = Report { figures: &figures, monthly: &monthly, previous: None, history: &[], own_kwh: None, landlord: &landlord, date: figures.input.end };
+        assert!(landlord_report(&lone).unwrap().starts_with(b"%PDF"));
+
+        let mut input = sample();
+        input.heating_pump = Some(crate::calc::Energy { kwh: dec!(200), cost: dec!(60), corrections: vec![] });
+        let current = calculate(input).unwrap();
+        let previous = (figures.clone(), monthly.clone());
+        let full = Report {
+            figures: &current, monthly: &monthly, previous: Some(&previous), history: std::slice::from_ref(&figures),
+            own_kwh: Some(dec!(2100)), landlord: &landlord, date: current.input.end,
+        };
+        let pdf = landlord_report(&full).unwrap();
+        std::fs::write(std::env::temp_dir().join("landlord_report.pdf"), &pdf).unwrap();
+    }
+
+    #[test]
+    fn bill_shows_differences_of_total_meters() {
+        let mut input = sample();
+        input.main_water = vec![crate::calc::MainWater {
+            name: "Hauptwasserzähler Keller".into(), reading: dec!(170), tenant_subs: dec!(60), total_subs: dec!(160),
+            split: crate::calc::Split { tenant_units: dec!(1), total_units: dec!(2) },
+        }];
+        input.pump = Some(crate::calc::Energy { kwh: dec!(4500), cost: dec!(1500), corrections: vec![] });
+        input.pump_split = crate::calc::Split { tenant_units: dec!(1), total_units: dec!(1) };
+        let figures = calculate(input).unwrap();
+        assert_eq!(figures.differences.len(), 2);
+        let landlord = Landlord { name: "Test".into(), ..Default::default() };
+        let tenant = Tenant { name: "Mieter".into(), lines: vec![] };
+        let pdf = render(&Bill {
+            draft: true, date: figures.input.end, landlord: &landlord, tenant: &tenant, salutation: "Hallo,",
+            figures: &figures, monthly: &Monthly::new(), previous: None,
+            down_payment: &NewDownPayment { old: dec!(130), new: dec!(120), from: figures.input.end },
+        }).unwrap();
+        std::fs::write(std::env::temp_dir().join("bill_differences.pdf"), &pdf).unwrap();
+    }
+
+    #[test]
+    fn bill_renders_with_heating_switched_off() {
+        let mut input = sample();
+        input.heating = crate::calc::Energy::default();
+        let figures = calculate(input).unwrap();
+        let previous = (calculate(sample()).unwrap(), Monthly::new());
+        let landlord = Landlord { name: "Test".into(), ..Default::default() };
+        let tenant = Tenant { name: "Mieter".into(), lines: vec![] };
+        let pdf = render(&Bill {
+            draft: true, date: figures.input.end, landlord: &landlord, tenant: &tenant, salutation: "Hallo,",
+            figures: &figures, monthly: &Monthly::new(), previous: Some(&previous),
+            down_payment: &NewDownPayment { old: dec!(130), new: dec!(120), from: figures.input.end },
+        });
+        assert!(pdf.unwrap().starts_with(b"%PDF"));
+    }
 }

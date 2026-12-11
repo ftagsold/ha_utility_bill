@@ -1,12 +1,42 @@
 // Tabs of the landlord.
 
 import { html, nothing, type TemplateResult } from "lit";
-import { amount, date, euro, firstOfMonth, kwh, month, number, parse, plain, snapToMonth, todo, entityName, entityValue, isMeter, isPrice, likelyPrice, type Cost, type Entities, type Source, type Meter, type Room } from "./lib";
+import { amount, date, euro, firstOfMonth, kwh, interval, intervals, month, number, parse, plain, short, snapToMonth, todo, entityName, entityValue, isMeter, isPrice, likelyPrice, type Billed, type Cost, type Entities, type HassEntity, type Source, type Split, type Meter, type Room } from "./lib";
 import type { Field, Panel } from "./panel";
-import { balance, heatingChart, icon, row, verdict, verdictTag } from "./ui";
+import { balance, differences, heatingChart, icon, row, verdict, verdictTag } from "./ui";
 
 const lines = (text: string) => text.split("\n").map((l) => l.trim()).filter(Boolean);
-const sources: Record<string, string> = { heating: "Heizung", hot_water: "Warmwasser", household: "Haushaltsstrom", landlord: "Eigener Strom" };
+const sources: Record<string, string> = { heating: "Heizung", hot_water: "Warmwasser", household: "Haushaltsstrom", landlord: "Eigener Strom", pump: "Wärmepumpe gesamt", heating_pump: "Umwälzpumpe", circulation_pump: "Zirkulationspumpe" };
+
+/** Correction dialog fields; kWh only shows for electricity targets, rebuilt when the target changes. */
+function correctionFields(v: Record<string, string>, costs: Cost[]): Field[] {
+  const target = v.target ?? "heating";
+  const options: [string, string][] = [["heating", "Heizung"], ["hot_water", "Warmwasser"], ["household", "Haushaltsstrom"], ["water", "Wasser und Abwasser"], ...costs.map((c) => [`fixed:${c.uid}`, c.name] as [string, string])];
+  const fields: Field[] = [{ name: "target", label: "Für", type: "select", value: target, options }];
+  if (["heating", "hot_water", "household"].includes(target)) fields.push({ name: "kwh", label: "kWh", type: "number", value: v.kwh });
+  fields.push({ name: "cost", label: "Betrag", type: "number", value: v.cost }, { name: "note", label: "Grund", value: v.note });
+  return fields;
+}
+
+/** Human label for a correction target: electricity source, water, or a fixed cost by its name. */
+function correctionName(costs: Cost[], target: string): string {
+  return sources[target] ?? (target === "water" ? "Wasser und Abwasser" : costs.find((c) => `fixed:${c.uid}` === target)?.name ?? target);
+}
+
+/** How a difference (heat-pump rest, main-water extra) is shared: fully tenant, fully landlord, or by key. */
+function splitControl(p: Panel, title: string, hint: string, split: Split, onChange: (s: Split) => Promise<unknown>) {
+  const tenant = Number(split.tenant_units), total = Number(split.total_units);
+  const now = total > 0 && tenant >= total ? "Voll Mieter" : tenant <= 0 ? "Voll Vermieter" : `Mieter ${plain(split.tenant_units)} von ${plain(split.total_units)}`;
+  return html`<div class="stack" style="gap:8px"><div><h3>${title}</h3><p class="small muted">${hint}</p></div>
+    <div class="row" style="flex-wrap:wrap;gap:8px"><span class="num grow">${now}</span>
+      <button class="btn quiet sm" @click=${() => onChange({ tenant_units: "1", total_units: "1" })}>Voll Mieter</button>
+      <button class="btn quiet sm" @click=${() => onChange({ tenant_units: "0", total_units: "1" })}>Voll Vermieter</button>
+      <button class="btn quiet sm" @click=${() => p.ask({
+        title, text: "Mieter-Einheiten von Einheiten gesamt, zum Beispiel 1 von 2 für die Hälfte.",
+        fields: [{ name: "tenant_units", label: "Mieter", type: "number", value: plain(split.tenant_units) }, { name: "total_units", label: "Gesamt", type: "number", value: plain(split.total_units) }],
+        submit: (v) => onChange({ tenant_units: v.tenant_units, total_units: v.total_units }),
+      })}>Schlüssel …</button></div></div>`;
+}
 
 const tenancyFields = (t?: { name: string; lines: string[]; salutation: string } | null): Field[] => [
   { name: "name", label: "Name der Mieter", value: t?.name },
@@ -55,8 +85,8 @@ export function overview(p: Panel): TemplateResult {
   const state = html`<section class="card"><h2>Stand</h2><div class="list">
         ${row("Zähler der Mieter", done("tenant"))}
         ${row("Eigene Zähler", done("landlord"))}
-        ${row("Feste Kosten", `${s.costs.filter((c) => c.amount !== null).length} von ${s.costs.length}`)}
-        ${row("Wasserrechnung", s.period!.water_invoice === null || s.period!.water_invoice === undefined ? html`<span class="tag todo">Fehlt noch</span>` : euro(s.period!.water_invoice))}
+        ${row("Feste Kosten", `${s.costs.filter(complete).length} von ${s.costs.length}`)}
+        ${row("Wasserrechnung", complete(s.water) ? euro(s.water.amount!) : html`<span class="tag todo">${s.water.amount === null ? "Fehlt noch" : "Lückenhaft"}</span>`)}
       </div></section>`;
   return html`
     <section class="card">
@@ -72,6 +102,8 @@ export function overview(p: Panel): TemplateResult {
     ${s.seen.some((x) => isSilent(x.seen)) ? html`<section class="card"><div class="head"><div class="grow"><h2>Stromzähler meldet sich nicht</h2>
       <p class="muted">Seit über einem Tag kommen keine Werte von ${s.seen.filter((x) => isSilent(x.seen)).map((x) => entityName(p.hass.states[x.entity], x.entity)).join(", ")}.</p></div>
       <button class="btn quiet" @click=${() => p.go("settings")}>Einstellungen</button></div></section>` : nothing}
+    ${(s.warnings ?? []).map((w) => html`<section class="card"><div class="head"><div class="grow"><h2>Hinweis</h2>
+      <p class="muted">${w}</p></div></div></section>`)}
     ${s.holds.map((h) => html`<section class="card">
       <div class="head"><div class="grow"><h2>Unklarer Stromzähler</h2>
         <p class="muted">${sources[h.source] ?? h.source} sprang von ${number(h.last, 1)} auf ${number(h.raw, 1)} kWh (${h.entity}).</p></div>
@@ -88,6 +120,8 @@ export function overview(p: Panel): TemplateResult {
       <section class="card"><span class="muted">Heizung</span><span class="mid">${kwh(s.energy.heating.kwh)}</span><span class="small muted">${euro(s.energy.heating.cost)}</span></section>
       <section class="card"><span class="muted">Warmwasser, ganzes Haus</span><span class="mid">${kwh(s.energy.hot_water.kwh)}</span><span class="small muted">${euro(s.energy.hot_water.cost)}</span></section>
       ${s.energy.household ? html`<section class="card"><span class="muted">Haushaltsstrom der Mieter</span><span class="mid">${kwh(s.energy.household.kwh)}</span><span class="small muted">${euro(s.energy.household.cost)}</span></section>` : nothing}
+      ${s.energy.heating_pump ? html`<section class="card"><span class="muted">Umwälzpumpe</span><span class="mid">${kwh(s.energy.heating_pump.kwh)}</span><span class="small muted">${euro(s.energy.heating_pump.cost)}</span></section>` : nothing}
+      ${s.energy.circulation_pump ? html`<section class="card"><span class="muted">Zirkulationspumpe</span><span class="mid">${kwh(s.energy.circulation_pump.kwh)}</span><span class="small muted">${euro(s.energy.circulation_pump.cost)}</span></section>` : nothing}
       ${s.settings.entities.landlord.length ? html`<section class="card"><span class="muted">Eigener Strom</span><span class="mid">${kwh(s.energy.landlord?.kwh ?? 0)}</span></section>` : nothing}
       <section class="card"><div class="row"><span class="muted grow">Vorauszahlung der Mieter</span>${verdictTag(s)}</div><span class="mid">${euro(s.down_payment.current)}</span>${verdict(s, false)}</section>
     </div>`;
@@ -115,10 +149,13 @@ function roomEditor(p: Panel, r: Room): TemplateResult {
     { name: "digits", label: "Stellen vor dem Komma", type: "number", value: String(m?.digits ?? 5) },
     { name: "decimals", label: "Stellen nach dem Komma", type: "number", value: String(m?.decimals ?? 3) },
   ];
+  const mains = p.state!.meters.filter((x) => x.main);
+  const mainOptions: [string, string][] = [["", "Keinem"], ...mains.map((x) => [String(x.id), x.name || "Hauptwasserzähler"] as [string, string])];
   const details = (m?: Meter): Field[] => [
     { name: "name", label: "Bezeichnung, zum Beispiel Waschmaschine (freiwillig)", value: m?.name, optional: true }, ...size(m),
+    ...(mains.length ? [{ name: "main_id", label: "Gehört zu Hauptzähler", type: "select" as const, value: String(m?.main_id ?? (mains.length === 1 ? mains[0].id : "")), options: mainOptions }] : []),
   ];
-  const int = (v: Record<string, string>) => ({ digits: Math.round(Number(v.digits)), decimals: Math.round(Number(v.decimals)) });
+  const int = (v: Record<string, string>) => ({ digits: Math.round(Number(v.digits)), decimals: Math.round(Number(v.decimals)), main_id: v.main_id ? Number(v.main_id) : null });
   const meter = (m: Meter) => html`<div class="row" style="flex-wrap:wrap"><span class="dot ${m.water}"></span>
     <div class="grow" style="min-width:140px">${m.label}<div class="small muted">${m.retired ? "Wird nach der nächsten Abrechnung entfernt" : `${m.digits} Stellen vor, ${m.decimals} nach dem Komma`}</div></div>
     ${m.retired
@@ -141,7 +178,7 @@ function roomEditor(p: Panel, r: Room): TemplateResult {
       <div class="row" style="flex-wrap:wrap">
       <button class="btn quiet sm" @click=${() => p.ask({ title: "Raum umbenennen", fields: [{ name: "name", label: "Name", value: r.name }], submit: (v) => p.act("PUT", `/rooms/${r.id}`, { ...r, name: v.name }) })}>Umbenennen</button></div></div>
     <div class="list">${meters.length ? meters.map(meter) : html`<p class="muted">Noch kein Zähler</p>`}</div>
-    <div class="row end">${add("cold", "Kaltwasserzähler")}${add("warm", "Warmwasserzähler")}<span class="grow"></span><button class="btn" @click=${() => (p.room = null)}>Fertig</button></div>
+    <div class="row end" style="flex-wrap:wrap">${add("cold", "Kaltwasserzähler")}${add("warm", "Warmwasserzähler")}<span class="grow"></span><button class="btn" @click=${() => (p.room = null)}>Fertig</button></div>
   </section>`;
 }
 
@@ -174,21 +211,141 @@ export function rooms(p: Panel): TemplateResult {
 
 // ---- costs ----
 
+/** Every day of the period has an invoice. */
+const complete = (b: Billed) => b.amount !== null && !b.gaps.length;
+
+
+/** Fields of a new amount: from when, how often it is billed, how much. */
+const rateFields = (from: string, last?: { every: number; amount: string }): Field[] => [
+  { name: "from_on", label: "Gilt ab", type: "date", value: from },
+  { name: "every", label: "Abgerechnet", type: "select", value: String(last?.every ?? 12), options: intervals },
+  { name: "amount", label: "Betrag je Abrechnung, ganzes Haus", type: "money", value: amount(last?.amount) },
+];
+
+/** One cost as a line of the table: what it is, what holds now, what it makes in the period, the tenants' part.
+ * Earlier amounts fold away under "Verlauf". Each amount holds until a new one is entered, also in the next periods. */
+function costLine(p: Panel, name: string, detail: string, b: Billed, cost: Cost | null, tenant: string | null, edit?: () => void): TemplateResult {
+  const s = p.state!;
+  const period = s.period!;
+  const sorted = [...b.rates].sort((x, y) => y.from_on.localeCompare(x.from_on));
+  const now = sorted.find((r) => r.from_on <= s.today) ?? sorted.at(-1);
+  const coming = sorted.filter((r) => r.from_on > s.today);
+  const add = () => p.ask({
+    title: `${name}: neuer Betrag`,
+    text: "Gilt ab diesem Tag, bis Sie einen neuen Betrag eintragen. Auch in den folgenden Zeiträumen.",
+    fields: rateFields(sorted.length ? firstOfMonth(s.today, 1) : period.start_on, sorted[0]),
+    submit: (v) => p.act("POST", "/rates", { cost_id: cost?.id ?? null, from_on: v.from_on, every: Number(v.every), amount: v.amount }),
+  });
+  const removable = (from: string) => from >= period.start_on || sorted.length === 1;
+  return html`<div class="line">
+    <div class="cell"><span class="num">${name}</span><span class="small muted">${detail}</span></div>
+    <div class="cell">${now
+      ? html`<span class="num">${euro(now.amount)} <span class="muted">${interval(now.every)}</span></span>
+        <span class="small muted">${now.from_on > s.today ? "ab" : "seit"} ${short(now.from_on)}${coming.length && now.from_on <= s.today ? html` · <span class="accent">ab ${short(coming.at(-1)!.from_on)} ${euro(coming.at(-1)!.amount)}</span>` : nothing}</span>`
+      : html`<span><span class="tag todo">Fehlt noch</span></span>`}</div>
+    <div class="cell r">${b.amount === null ? html`<span class="muted">–</span>` : html`<span class="num">${euro(b.amount)}</span>`}
+      ${b.gaps.length && b.amount !== null ? html`<span class="tag todo">bis ${short(b.gaps[0][1])} fehlt</span>` : nothing}</div>
+    <div class="cell r">${tenant === null ? html`<span class="small muted">nach Verbrauch</span>` : html`<span class="num">${tenant}</span>`}</div>
+    <div class="cell actions">
+      <button class="btn quiet sm" aria-label="${name}: neuer Betrag" @click=${add}>${icon("plus")}Betrag</button>
+      ${edit ? html`<button class="btn quiet sm" aria-label="${name} bearbeiten" @click=${edit}>Bearbeiten</button>` : nothing}</div>
+    ${sorted.length > 1 ? html`<details class="history"><summary class="small muted">Verlauf, ${sorted.length} Beträge</summary>
+      <div class="list small capped">${sorted.map((r) => html`<div class="row"><span class="grow muted">Ab ${short(r.from_on)}</span>
+        <span class="num">${euro(r.amount)} ${interval(r.every)}</span>
+        ${removable(r.from_on) ? html`<button class="btn quiet sm" aria-label="Betrag ab ${short(r.from_on)} entfernen" @click=${() => p.run(() => p.act("DELETE", `/rates/${r.id}`))}>Entfernen</button>` : nothing}</div>`)}</div>
+    </details>` : nothing}
+  </div>`;
+}
+
+/** Electricity meters without Home Assistant, with their price. */
+/** Electricity meters read by hand: their kWh readings belong with the other readings, not the costs. */
+export function energyReadings(p: Panel): TemplateResult | typeof nothing {
+  const s = p.state!;
+  const period = s.period!;
+  const manual = s.settings.entities.manual;
+  if (!manual.length) return nothing;
+  const enter = (source: Source, kind: "start" | "interim" | "end", title: string, value?: string, day?: string) => p.ask({
+    title: `${sources[source]}: ${title}`,
+    fields: [
+      ...(kind === "interim" ? [{ name: "day", label: "Abgelesen am Morgen des", type: "date" as const, value: day }] : []),
+      { name: "value", label: "Zählerstand in kWh", type: "number", value: plain(value) },
+    ],
+    submit: (v) => p.act("POST", "/energy-readings", { source, kind, day: kind === "interim" ? v.day : null, value: v.value }),
+  });
+  const meter = (source: Source) => {
+    const own = s.energy_readings.filter((r) => r.source === source);
+    const edge = (kind: "start" | "end", title: string) => {
+      const r = own.find((x) => x.kind === kind);
+      return html`<div class="row"><span class="grow muted">${title}</span>
+        ${r ? html`<span class="num">${number(r.value, 1)} kWh</span>` : html`<span class="tag todo">Fehlt noch</span>`}
+        ${r?.carried ? html`<span class="small muted">Aus der letzten Abrechnung</span>`
+          : html`<button class="btn quiet sm" aria-label="${sources[source]} ${title}" @click=${() => enter(source, kind, title, r?.value)}>${r ? "Ändern" : "Eintragen"}</button>`}</div>`;
+    };
+    // newest first, long histories scroll
+    return html`<div class="stack meter-card"><h3>${sources[source]}</h3><div class="list small capped">
+      ${edge("end", `Stand am Ende des ${date(period.end_on)}`)}
+      ${own.filter((r) => r.kind === "interim").sort((a, b) => b.day!.localeCompare(a.day!)).map((r) => html`<div class="row"><span class="grow muted">Zwischenstand ${date(r.day!)}</span><span class="num">${number(r.value, 1)} kWh</span>
+        <button class="btn quiet sm" aria-label="Zwischenstand ${date(r.day!)} entfernen" @click=${() => p.run(() => p.act("DELETE", `/energy-readings/${r.id}`))}>Entfernen</button></div>`)}
+      ${edge("start", `Stand am ${date(period.start_on)}`)}
+    </div>
+    <div class="row"><button class="btn quiet sm" @click=${() => enter(source, "interim", "Zwischenstand", undefined, s.today)}>${icon("plus")}Zwischenstand</button></div></div>`;
+  };
+  return html`<section class="card">
+    <h2>Abgelesene Stromzähler</h2>
+    <p class="small muted">Der Verbrauch zwischen zwei Ablesungen wird gleichmäßig auf die Tage verteilt.</p>
+    <div class="grid2">${manual.filter((m) => m !== "landlord").map(meter)}</div>
+  </section>`;
+}
+
+/** The price per kWh for the hand-read electricity: entered by hand, or kept from an entity. */
+function energyPrice(p: Panel): TemplateResult | typeof nothing {
+  const s = p.state!;
+  const period = s.period!;
+  const e = s.settings.entities;
+  if (e.price_off || !e.manual.length) return nothing;
+  const prices = [...s.prices].reverse();
+  // one price for everything: once it comes from an entity, the service keeps the history itself
+  const auto = e.price !== "";
+  return html`<div class="stack" style="gap:8px;margin-top:20px;border-top:1px solid var(--line);padding-top:16px">
+    <div class="head"><h2>Strompreis</h2>${auto ? nothing : html`<button class="btn quiet sm" @click=${() => p.ask({
+      title: "Strompreis",
+      text: "Gilt für den abgelesenen Verbrauch ab diesem Tag. Zwischenstände am Tag einer Preisänderung machen die Aufteilung genauer.",
+      fields: [{ name: "from_on", label: "Gilt ab", type: "date", value: prices.length ? s.today : period.start_on }, { name: "price", label: "Preis pro kWh in Euro, zum Beispiel 0,32", type: "number" }],
+      submit: (v) => p.act("PUT", "/prices", v),
+    })}>${icon("plus")}Strompreis</button>`}</div>
+    <p class="small muted">${auto
+      ? "Der Strompreis kommt aus Home Assistant und wird automatisch gepflegt. Ein neuer Wert gilt ab dem Tag der Änderung."
+      : "Preis pro kWh für den abgelesenen Strom; ein Betrag gilt bis zur nächsten Änderung."}</p>
+    <div class="list small capped">${prices.length ? prices.map((x) => html`<div class="row"><span class="grow muted">Ab ${date(x.from)}</span><span class="num">${number(x.price, 4)} €/kWh</span>
+      ${!auto && x.from >= period.start_on ? html`<button class="btn quiet sm" aria-label="Preis ab ${date(x.from)} entfernen" @click=${() => p.run(() => p.act("DELETE", `/prices/${x.from}`))}>Entfernen</button>` : nothing}</div>`)
+      : html`<div class="row"><span class="grow">Strompreis</span>${auto ? html`<span class="small muted">Wird nach der nächsten Messung übernommen</span>` : html`<span class="tag todo">Fehlt noch</span>`}</div>`}</div>
+  </div>`;
+}
+
+// the usual keys of the Betriebskostenverordnung, plus whatever was typed before
+const keys = ["Wohnfläche m²", "Nutzfläche m²", "Personen", "Wohneinheiten", "Miteigentumsanteile", "Verbrauch", "Gleiche Teile", "Prozent"];
+
 export function costs(p: Panel): TemplateResult {
   const s = p.state!;
   const period = s.period!;
-  const body = { end_on: period.end_on, water_invoice: period.water_invoice ?? null, paid_override: period.paid_override ?? null };
+  const body = { end_on: period.end_on, paid_override: period.paid_override ?? null };
   const costForm = (c?: Cost) => p.ask({
     title: c ? c.name : "Neue Kostenart",
     fields: [
       { name: "name", label: "Kostenart", value: c?.name },
-      { name: "amount", label: "Betrag im Zeitraum, ganzes Haus", type: "money", value: amount(c?.amount), optional: true },
-      { name: "key", label: "Verteilt nach", value: c?.key ?? "Wohnfläche m²" },
+      { name: "key", label: "Verteilt nach", value: c?.key ?? "Wohnfläche m²", suggest: [...new Set([...keys, ...s.costs.map((x) => x.key)])] },
       { name: "tenant_units", label: "Anteil der Mieter", type: "number", value: plain(c?.tenant_units) },
       { name: "total_units", label: "Gesamt", type: "number", value: plain(c?.total_units) },
+      // a new cost gets its first amount right away, later ones come with "Neuer Betrag"
+      ...(c ? [] : rateFields(period.start_on).map((f) => ({ ...f, optional: f.name === "amount" }))),
     ],
-    remove: c ? () => p.act("DELETE", `/costs/${c.id}`) : undefined,
-    submit: (v) => p.act(c ? "PUT" : "POST", c ? `/costs/${c.id}` : "/costs", { ...v, amount: v.amount || null }),
+    remove: c && c.deletable !== false ? () => p.act("DELETE", `/costs/${c.id}`) : undefined,
+    submit: async (v) => {
+      const units = { name: v.name, key: v.key, tenant_units: v.tenant_units, total_units: v.total_units };
+      if (c) return p.act("PUT", `/costs/${c.id}`, units);
+      const created = await p.act<{ id: number }>("POST", "/costs", units);
+      if (v.amount) await p.act("POST", "/rates", { cost_id: created.id, from_on: v.from_on, every: Number(v.every), amount: v.amount });
+    },
   });
   const payments = [...(s.down_payment.all ?? [])].sort((a, b) => b.from.localeCompare(a.from));
   const inline = (event: SubmitEvent, act: (value: (name: string) => string) => Promise<unknown>) => {
@@ -204,13 +361,6 @@ export function costs(p: Panel): TemplateResult {
   return html`
     <div class="grid2">
       <div class="stack">
-      <section class="card">
-        <div class="row"><h2 class="grow">Wasser und Abwasser</h2>${body.water_invoice === null ? html`<span class="tag todo">Fehlt noch</span>` : html`<span class="tag ok">${euro(body.water_invoice)}</span>`}</div>
-        <form class="row" style="align-items:end" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/period", { ...body, water_invoice: v("amount").trim() ? money(v("amount")) : null }))}>
-          <label class="field grow">Rechnungsbetrag für das ganze Haus<input name="amount" inputmode="decimal" placeholder="0,00" .value=${amount(body.water_invoice)}></label>
-          <button class="btn quiet">Speichern</button></form>
-        <p class="small muted">Wird nach gemessenem Wasser aufgeteilt.</p>
-      </section>
       <section class="card"><h2>Zeitraum</h2>
         <form class="row" style="align-items:end" @submit=${(e: SubmitEvent) => inline(e, (v) => p.act("PUT", "/period", { ...body, end_on: v("end_on") }))}>
           <label class="field grow">Letzter Tag<input name="end_on" type="date" required .value=${period.end_on}></label><button class="btn quiet">Speichern</button></form>
@@ -224,31 +374,31 @@ export function costs(p: Panel): TemplateResult {
           <label class="field grow" style="min-width:110px">Monatlich<input name="amount" inputmode="decimal" .value=${amount(s.down_payment.current)}></label>
           <label class="field grow" style="min-width:150px">Gilt ab<input name="from" type="date" required min=${firstOfMonth(period.start_on, 0)} .value=${firstOfMonth(s.today, 1)} @change=${snapToMonth}></label>
           <button class="btn quiet">Speichern</button></form>
-        <div class="list small">${payments.slice(0, 2).map((x) => row(html`<span class="muted">Ab ${month(x.from)}</span>`, euro(x.amount)))}</div>
+        <div class="list small capped">${payments.slice(0, 2).map((x) => row(html`<span class="muted">Ab ${month(x.from)}</span>`, euro(x.amount)))}</div>
       </section>
     </div>
     <section class="card">
-      <div class="head"><h2>Feste Kosten</h2><button class="btn quiet sm" @click=${() => costForm()}>${icon("plus")}Kostenart</button></div>
-      ${s.costs.length ? html`<div class="scroll"><table style="min-width:640px">
-        <thead><tr><th>Kostenart</th><th>Verteilt nach</th><th>Mieter</th><th>Gesamt</th><th class="r">Betrag</th><th class="r">Anteil Mieter</th><th></th></tr></thead>
-        <tbody>${s.costs.map((c) => html`<tr><td class="num">${c.name}</td><td>${c.key}</td><td>${plain(c.tenant_units)}</td><td>${plain(c.total_units)}</td>
-          <td class="r">${c.amount === null ? html`<span class="tag todo">Fehlt noch</span>` : euro(c.amount)}</td>
-          <td class="r num">${c.amount === null ? "–" : euro((Number(c.amount) * Number(c.tenant_units)) / Number(c.total_units))}</td>
-          <td class="r"><button class="btn quiet sm" aria-label="${c.name} bearbeiten" @click=${() => costForm(c)}>Bearbeiten</button></td></tr>`)}</tbody></table></div>`
-        : html`<p class="muted">Zum Beispiel Grundsteuer, Versicherung oder Müllabfuhr.</p>`}
+      <div class="head"><div><h2>Kosten</h2><p class="small muted" style="margin-top:4px">Ein Betrag gilt, bis ein neuer eingetragen wird.</p></div>
+        <button class="btn quiet sm" @click=${() => costForm()}>${icon("plus")}Kostenart</button></div>
+      <div class="costs">
+        <div class="line heading"><div class="cell">Kostenart</div><div class="cell">Aktueller Betrag</div><div class="cell r">Im Zeitraum</div><div class="cell r">Mieter</div><div class="cell"></div></div>
+        ${costLine(p, "Wasser und Abwasser", "Nach gemessenem Wasser", s.water, null, null)}
+        ${s.costs.map((c) => costLine(p, c.name, `${c.key}: ${plain(c.tenant_units)} von ${plain(c.total_units)}`, c, c,
+          c.amount === null ? "–" : euro((Number(c.amount) * Number(c.tenant_units)) / Number(c.total_units)), () => costForm(c)))}
+      </div>
+      ${s.costs.length ? nothing : html`<p class="small muted">Weitere Kostenarten, zum Beispiel Grundsteuer, Versicherung oder Müllabfuhr.</p>`}
+      ${energyPrice(p)}
     </section>
     <div class="grid2">
       <section class="card">
-        <div class="head"><h2>Stromkorrekturen</h2><button class="btn quiet sm" @click=${() => p.ask({
-          title: "Stromkorrektur",
-          text: "Für Verbrauch, den Home Assistant nicht gemessen hat. Erscheint in der Abrechnung.",
-          fields: [
-            { name: "source", label: "Für", type: "select", options: [["heating", "Heizung"], ["hot_water", "Warmwasser"], ["household", "Haushaltsstrom"]] },
-            { name: "kwh", label: "kWh", type: "number" }, { name: "cost", label: "Kosten", type: "number" }, { name: "note", label: "Grund" },
-          ],
+        <div class="head"><h2>Korrekturen</h2><button class="btn quiet sm" @click=${() => p.ask({
+          title: "Korrektur",
+          text: "Passt eine Kostenart an, z.B. Verbrauch den Home Assistant nicht gemessen hat oder eine Rückzahlung (negativer Betrag). Erscheint in der Abrechnung.",
+          fields: correctionFields({}, s.costs),
+          rebuild: (v) => correctionFields(v, s.costs),
           submit: (v) => p.act("POST", "/corrections", v),
         })}>${icon("plus")}Korrektur</button></div>
-        ${s.corrections.length ? html`<div class="list">${s.corrections.map((c) => html`<div class="row"><div class="grow">${sources[c.source]}: ${c.note}<div class="small muted">${kwh(c.kwh)}, ${euro(c.cost)}</div></div>
+        ${s.corrections.length ? html`<div class="list">${s.corrections.map((c) => html`<div class="row"><div class="grow">${correctionName(s.costs, c.target)}: ${c.note}<div class="small muted">${Number(c.kwh) ? html`${kwh(c.kwh)}, ` : nothing}${euro(c.cost)}</div></div>
           <button class="btn quiet sm" @click=${() => p.run(() => p.act("DELETE", `/corrections/${c.id}`))}>Entfernen</button></div>`)}</div>` : html`<p class="muted">Keine</p>`}
       </section>
     </div>`;
@@ -256,46 +406,112 @@ export function costs(p: Panel): TemplateResult {
 
 // ---- settings ----
 
-const inputs: { source: Source; title: string; hint: string; needed: boolean }[] = [
-  { source: "heating", title: "Heizung", hint: "Strom, den die Wärmepumpe zum Heizen der Mietwohnung braucht. Wird voll berechnet.", needed: true },
-  { source: "hot_water", title: "Warmwasser", hint: "Strom für das Warmwasser des ganzen Hauses. Wird nach Verbrauch aufgeteilt.", needed: true },
-  { source: "household", title: "Haushaltsstrom der Mieter", hint: "Nur, wenn Sie den Mietern Strom weiterverkaufen. Wird voll berechnet.", needed: false },
-  { source: "landlord", title: "Eigener Haushaltsstrom", hint: "Wird nur angezeigt.", needed: false },
+type Input = { source: Source; title: string; hint: string };
+const household: Input[] = [
+  { source: "household", title: "Haushaltsstrom der Mieter", hint: "Nur, wenn Sie den Mietern Strom weiterverkaufen. Wird voll berechnet." },
+  { source: "landlord", title: "Eigener Haushaltsstrom", hint: "Wird nur angezeigt." },
 ];
+const heatPump: Input[] = [
+  { source: "pump", title: "Gesamtzähler", hint: "Optional. Vorgeschalteter Zähler für den Gesamtverbrauch der Wärmepumpe. Der Rest nach Heizung, Warmwasser und Pumpen wird unten zugeordnet." },
+  { source: "heating", title: "Heizung", hint: "Strom, den die Wärmepumpe zum Heizen der Mietwohnung braucht. Wird voll berechnet." },
+  { source: "hot_water", title: "Warmwasser", hint: "Strom für das Warmwasser des ganzen Hauses. Wird nach Verbrauch aufgeteilt." },
+  { source: "heating_pump", title: "Umwälzpumpe", hint: "Optional. Pumpe im Heizkreis. Zählt zur Heizung." },
+  { source: "circulation_pump", title: "Zirkulationspumpe", hint: "Optional. Hält das Warmwasser in Bewegung. Zählt zum Warmwasser." },
+];
+const inputs = [...heatPump, ...household];
+
+type Mode = "ha" | "hand" | "off";
+const modeNames: Record<Mode, string> = { ha: "Home Assistant", hand: "Von Hand", off: "Aus" };
+
+/** One setting row: where its value comes from and how to change that. The price is one of them. */
+interface Row {
+  title: string;
+  hint: string;
+  /** Entities in use now, read fresh. */
+  ids: (e: Entities) => string[];
+  hand: (e: Entities) => boolean;
+  /** The change that leaves exactly these entities and this hand state. */
+  change: (e: Entities, ids: string[], hand: boolean) => Partial<Entities>;
+  picker: { hint: string; accept: (x: HassEntity) => boolean; first?: (x: HassEntity) => boolean; multiple: boolean };
+  text: { hand: string; off: string };
+  missing?: boolean;
+  warning?: string;
+  seen?: (id: string) => string | undefined;
+}
 
 export function settings(p: Panel): TemplateResult {
   const s = p.state!;
   const e = s.settings.entities;
-  const save = (change: Partial<Entities>) => p.act("PUT", "/entities", { ...e, ...change });
-  const entity = (id: string, remove: () => unknown, label: string, seen?: string) => {
+  const fresh = () => p.state!.settings.entities;
+  const save = (change: Partial<Entities>) => p.act("PUT", "/entities", { ...fresh(), ...change });
+  const manual = (source: Source) => e.manual.includes(source);
+  const entityLine = (id: string, seen?: string) => {
     const state = p.hass.states[id];
-    const silent = seen !== undefined && isSilent(seen);
     return html`<div class="row" style="flex-wrap:wrap"><div class="grow" style="min-width:150px">${entityName(state, id)}<div class="small muted">${id}</div>
-        ${silent ? html`<div class="small bad">Zuletzt gemeldet am ${date(seen.slice(0, 10))}</div>` : nothing}</div>
-      <span class="num ${state ? "" : "bad"}">${entityValue(state)}</span>
-      <button class="btn quiet sm" aria-label="${entityName(state, id)} ${label}" @click=${remove}>${label}</button></div>`;
+        ${seen !== undefined && isSilent(seen) ? html`<div class="small bad">Zuletzt gemeldet am ${date(seen.slice(0, 10))}</div>` : nothing}</div>
+      <span class="num ${state ? "" : "bad"}">${entityValue(state)}</span></div>`;
   };
-  const pickPrice = () => p.choose({
-    title: "Strompreis", hint: "Preis pro Kilowattstunde, zum Beispiel in €/kWh oder ct/kWh.", accept: isPrice, first: likelyPrice, taken: [e.price],
-    submit: (id) => save({ price: id }),
+  // entities of every row, so none is counted twice
+  const everyId = (x: Entities) => [...inputs.flatMap((i) => x[i.source]), ...(x.price ? [x.price] : [])];
+
+  // every row the same: the switch, below it what that means right now
+  const setting = (r: Row) => {
+    const ids = r.ids(e);
+    const mode: Mode = ids.length ? "ha" : r.hand(e) ? "hand" : "off";
+    const pick = (adding: boolean) => p.choose({
+      title: r.title, hint: r.picker.hint, accept: r.picker.accept, first: r.picker.first, multiple: adding && r.picker.multiple,
+      taken: everyId(fresh()).filter((id) => !r.ids(fresh()).includes(id)),
+      chosen: adding ? () => r.ids(fresh()) : undefined,
+      remove: adding ? (id) => save(r.change(fresh(), r.ids(fresh()).filter((x) => x !== id), false)) : undefined,
+      // one save: the entity in, the hand reading out
+      submit: (id) => save(r.change(fresh(), r.picker.multiple && adding ? [...r.ids(fresh()), id] : [id], false)),
+    });
+    const to = (m: Mode) => {
+      if (m === "ha") return pick(false);
+      const change = r.change(fresh(), [], m === "hand");
+      if (mode !== "ha") return p.run(() => save(change));
+      return p.ask({
+        title: `${r.title}: Home Assistant nicht mehr verwenden?`,
+        text: "Der bisherige Verbrauch bleibt in der Abrechnung. Neues wird nicht mehr aus Home Assistant übernommen.",
+        fields: [], confirm: "Umstellen", submit: () => save(change),
+      });
+    };
+    const body = mode === "ha"
+      ? html`${ids.map((id) => entityLine(id, r.seen?.(id)))}
+        <div class="row end"><button class="btn quiet sm" @click=${() => pick(true)}>Ändern</button></div>`
+      : html`<p class="small muted">${mode === "hand" ? r.text.hand : r.text.off}</p>`;
+    return html`<div class="setting">
+      <div><div class="row"><h2>${r.title}</h2>${r.missing ? html`<span class="tag todo">Fehlt noch</span>` : nothing}</div><p class="small muted" style="margin-top:4px">${r.hint}</p></div>
+      <div class="stack" style="gap:8px">
+        <div class="seg" role="group" aria-label=${r.title}>${(["ha", "hand", "off"] as Mode[]).map((m) => html`<button aria-pressed=${mode === m} @click=${() => (mode === m ? undefined : to(m))}>${modeNames[m]}</button>`)}</div>
+        ${body}
+        ${r.warning ? html`<p class="small bad">${r.warning}</p>` : nothing}
+      </div></div>`;
+  };
+
+  const meterHint = "Stromzähler, der immer weiter zählt. Gezählt wird ab jetzt. Mehrere Zähler werden addiert.";
+  const meter = ({ source, title, hint }: Input) => setting({
+    title, hint,
+    ids: (x) => x[source],
+    hand: (x) => x.manual.includes(source),
+    change: (x, ids, hand) => ({ [source]: ids, manual: [...x.manual.filter((m) => m !== source), ...(hand ? [source] : [])] }),
+    picker: { hint: meterHint, accept: isMeter, multiple: true },
+    text: { hand: `Zählerstände unter Ablesung${e.price ? "" : ", Preis unter Kosten"}`, off: "Nicht erfasst" },
+    seen: (id) => s.seen.find((x) => x.source === source && x.entity === id)?.seen,
   });
-  const add = (label: string, click: () => unknown) => html`<button class="btn quiet sm" style="align-self:flex-start" @click=${click}>${icon("plus")}${label}</button>`;
-  const setting = (title: string, hint: string, missing: boolean, content: unknown) => html`<div class="setting">
-    <div><div class="row"><h2>${title}</h2>${missing ? html`<span class="tag todo">Fehlt noch</span>` : nothing}</div><p class="small muted" style="margin-top:4px">${hint}</p></div>
-    <div>${content}</div></div>`;
-  const price = setting("Strompreis", "Gilt für jeden Verbrauch ab dem Moment, in dem sich der Preis ändert.", !e.price,
-    e.price ? entity(e.price, pickPrice, "Ändern") : add("Entität wählen", pickPrice));
-  const meter = ({ source, title, hint, needed }: (typeof inputs)[number]) => setting(title, hint, needed && !e[source].length, html`
-    ${e[source].map((id) => entity(id, () => p.ask({
-      title: `${entityName(p.hass.states[id], id)} entfernen?`,
-      text: "Der bisherige Verbrauch bleibt in der Abrechnung. Neuer Verbrauch wird nicht mehr gezählt.",
-      fields: [], confirm: "Entfernen", submit: () => save({ [source]: e[source].filter((x) => x !== id) }),
-    }), "Entfernen", s.seen.find((x) => x.source === source && x.entity === id)?.seen))}
-    ${add(e[source].length ? "Weiterer Zähler" : "Entität wählen", () => p.choose({
-      title, hint: "Stromzähler, der immer weiter zählt. Gezählt wird ab jetzt. Mehrere Zähler werden addiert.", accept: isMeter,
-      taken: inputs.flatMap((i) => e[i.source]),
-      submit: (id) => save({ [source]: [...e[source], id] }),
-    }))}`);
+  const sensors = inputs.some((i) => e[i.source].length > 0);
+  const priceRow = setting({
+    title: "Strompreis",
+    hint: "Der Preis pro kWh für den gesamten Stromverbrauch, egal ob die Zählerstände aus Home Assistant oder von Hand kommen. Ein neuer Wert gilt ab dem Tag der Änderung.",
+    ids: (x) => (x.price ? [x.price] : []),
+    hand: (x) => !x.price_off,
+    change: (_, ids, hand) => ({ price: ids[0] ?? "", price_off: !ids.length && !hand }),
+    picker: { hint: "Preis pro Kilowattstunde, zum Beispiel in €/kWh oder ct/kWh.", accept: isPrice, first: likelyPrice, multiple: false },
+    text: { hand: "Preis unter Kosten", off: "Ohne Preis werden keine Stromkosten berechnet." },
+    missing: s.missing.includes("Strompreis in den Einstellungen"),
+    warning: !e.price && sensors ? "Zähler aus Home Assistant brauchen den Preis aus Home Assistant." : undefined,
+  });
+  const withPump = e.pump.length > 0 || manual("pump");
   const l = s.settings.landlord;
   const t = s.tenancy;
   const person = (name: string, address: string[], extra: unknown) => html`<div class="grow">${name
@@ -322,7 +538,57 @@ export function settings(p: Panel): TemplateResult {
           })}>Mieterwechsel</button></div>
       </section>` : nothing}
     </div>
-    <section class="card"><div class="list">${price}${inputs.map(meter)}</div></section>`;
+    <section class="card"><h2>Strom</h2><div class="list">${priceRow}${household.map(meter)}</div></section>
+    <section class="card"><h2>Wärmepumpe</h2><div class="list">${heatPump.map(meter)}</div>
+      ${withPump ? html`<div style="border-top:1px solid var(--line);padding-top:12px">${splitControl(p, "Rest des Gesamtzählers",
+        "Was nach Heizung, Warmwasser und Pumpen übrig bleibt, zum Beispiel Standby. Wem der Rest zugerechnet wird.",
+        s.settings.pump_split, (pump_split) => p.act("PUT", "/splits", { pump_split }))}</div>` : nothing}
+    </section>
+    ${mainMeters(p)}
+    <section class="card" style="border:1px solid var(--bad, #c92a2a)">
+      <h2 style="color:var(--bad, #c92a2a)">Gefahrenzone</h2>
+      <p class="small muted">Archiviert alle Fotos und PDFs als ZIP in WebDAV und setzt danach das ganze System auf einen leeren Zustand zurück. Alle Mieterdaten werden gelöscht. Das lässt sich nicht rückgängig machen.</p>
+      <button class="btn" style="background:var(--bad, #c92a2a);color:#fff" @click=${() => p.ask({
+        title: "System archivieren und zurücksetzen?",
+        text: `Alle Daten werden gelöscht und das System zurückgesetzt. Zur Bestätigung den genauen Namen der Mieter eingeben: ${s.tenancy?.name ?? ""}`,
+        fields: [{ name: "confirm", label: "Name der Mieter" }],
+        confirm: "Unwiderruflich zurücksetzen",
+        submit: (v) => p.startReset(v.confirm),
+      })}>System zurücksetzen</button>
+    </section>`;
+}
+
+/** Main water meters: configured here (entity or hand), each with party and its own difference split. */
+function mainMeters(p: Panel): TemplateResult {
+  const s = p.state!;
+  const mains = (s.meters ?? []).filter((m) => m.main);
+  const half: Split = { tenant_units: "0", total_units: "1" };
+  const form = (m?: Meter) => p.ask({
+    title: m ? "Hauptwasserzähler" : "Neuer Hauptwasserzähler",
+    text: "Misst den Gesamtbezug. Mit Entity wird der Wert aus Home Assistant gelesen, sonst von Hand/Foto unter Ablesung.",
+    fields: [
+      { name: "name", label: "Name (freiwillig)", value: m?.name, optional: true },
+      { name: "party", label: "Steht bei", type: "select", value: m?.party ?? "tenant", options: [["tenant", "Mieter"], ["landlord", "Vermieter"]] },
+      { name: "entity", label: "Home-Assistant-Entity (leer = Handeingabe)", value: m?.entity ?? "", optional: true },
+      { name: "digits", label: "Stellen vor dem Komma", type: "number", value: String(m?.digits ?? 6) },
+      { name: "decimals", label: "Stellen nach dem Komma", type: "number", value: String(m?.decimals ?? 3) },
+    ],
+    remove: m ? () => p.act("DELETE", `/main-meters/${m.id}`) : undefined,
+    submit: (v) => p.act(m ? "PUT" : "POST", m ? `/main-meters/${m.id}` : "/main-meters", {
+      name: v.name, party: v.party, entity: v.entity, split: m?.main_split ?? half,
+      digits: Math.round(Number(v.digits)), decimals: Math.round(Number(v.decimals)),
+    }),
+  });
+  const save = (m: Meter, split: Split) => p.act("PUT", `/main-meters/${m.id}`, { name: m.name, party: m.party, entity: m.entity ?? "", split, digits: m.digits, decimals: m.decimals });
+  return html`<section class="card">
+    <div class="head"><h2>Hauptwasserzähler</h2><button class="btn quiet sm" @click=${() => form()}>${icon("plus")}Hauptwasserzähler</button></div>
+    <p class="small muted">Ordne die Einzelzähler in den Räumen einem Hauptzähler zu. Die Differenz wird nach dem Schlüssel verteilt.</p>
+    ${mains.length ? mains.map((m) => html`<div class="stack" style="gap:8px;border-top:1px solid var(--line);padding-top:12px">
+      <div class="row"><div class="grow">${m.name || "Hauptwasserzähler"}<div class="small muted">${m.party === "tenant" ? "Bei den Mietern" : "Beim Vermieter"} · ${m.entity ? `aus ${m.entity}` : "Handeingabe"}</div></div>
+        <button class="btn quiet sm" @click=${() => form(m)}>Bearbeiten</button></div>
+      ${splitControl(p, "Differenz", "Wem die Differenz zu den Einzelzählern zugerechnet wird.", m.main_split ?? half, (split) => save(m, split))}
+    </div>`) : html`<p class="muted">Keiner</p>`}
+  </section>`;
 }
 
 // ---- bill ----
@@ -353,11 +619,12 @@ export function bill(p: Panel): TemplateResult {
     </div></section>
     <div class="grid2">
       <section class="card"><h2>Kosten der Mieter</h2><div class="list">${figures.lines.map((l) => row(l.name, euro(l.share)))}</div>
+        ${differences(figures)}
         <button class="btn quiet sm" @click=${() => p.ask({
           title: "Tatsächlich gezahlt",
           text: "Nur nötig, wenn die Mieter mehr oder weniger als vereinbart gezahlt haben. Leer gilt die vereinbarte Summe.",
           fields: [{ name: "paid", label: "Summe der Vorauszahlungen", type: "money", value: amount(period.paid_override), optional: true }],
-          submit: (v) => p.act("PUT", "/period", { end_on: period.end_on, water_invoice: period.water_invoice ?? null, paid_override: v.paid || null }),
+          submit: (v) => p.act("PUT", "/period", { end_on: period.end_on, paid_override: v.paid || null }),
         })}>Vorauszahlungen anpassen</button></section>
       <div class="stack">
         <section class="card"><h2>Neue Vorauszahlung</h2>
@@ -373,13 +640,15 @@ export function bill(p: Panel): TemplateResult {
             await p.api.send("GET", `/bill/draft?${new URLSearchParams({ ...v, period: String(v.period) })}`);
             await p.api.open(`/bill/draft?${new URLSearchParams({ ...v, period: String(v.period) })}`);
           })}>Entwurf als PDF ansehen</button>
+          <label class="row" style="gap:8px;margin:8px 0"><input type="checkbox" id="landlord-copy"> <span>Auch eine eigene Übersicht erstellen (nur für Sie, keine Mieter-Abrechnung)</span></label>
           <button class="btn lg" ?disabled=${p.busy || !period.ended} @click=${() => p.run(async () => {
             const v = values();
+            const copy = p.renderRoot.querySelector<HTMLInputElement>("#landlord-copy")?.checked ?? false;
             p.ask({
               title: "Abrechnung jetzt erstellen?",
               text: `${balance(figures, false)}: ${euro(Math.abs(Number(figures.balance)))}. Neue Vorauszahlung ab ${month(v.from)}: ${euro(v.down_payment)}. Das lässt sich nicht rückgängig machen.`,
               fields: [], confirm: "Abrechnung erstellen",
-              submit: async () => { await p.act("POST", "/bill", v); p.go("archive"); },
+              submit: async () => { await p.act("POST", "/bill", { ...v, landlord_copy: copy }); p.go("archive"); },
             });
           })}>Abrechnung erstellen</button></section>
       </div>

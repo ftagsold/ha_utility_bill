@@ -117,4 +117,20 @@ impl Storage {
         }
         Ok(data)
     }
+
+    /// Removes a file. A missing file counts as done.
+    pub async fn delete(&self, path: &str) -> Result<(), StorageError> {
+        let status = self.request(Method::DELETE, self.url(path)).send().await.map_err(unavailable)?.status();
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(unavailable(format!("delete returned {status}")))
+        }
+    }
+
+    /// Uploads to a fresh path, replacing anything there (used for the reset archive).
+    pub async fn put_overwrite(&self, path: &str, mime: &str, data: Vec<u8>) -> Result<(), StorageError> {
+        self.delete(path).await.ok();
+        self.put(path, mime, data).await
+    }
 }

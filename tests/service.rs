@@ -86,6 +86,7 @@ impl Bench {
             storage: Storage::new(&url, "user".into(), token.into()).unwrap(),
             ocr: None,
             ocr_turn: Arc::new(tokio::sync::Semaphore::new(1)),
+            reset: Arc::new(tokio::sync::Mutex::new(Default::default())),
             now: Arc::new(move || *clock.lock().unwrap()),
         };
         Self { landlord: router(app.clone(), Role::Landlord), tenant: router(app, Role::Tenant), dav: shared, now, pool }
@@ -200,8 +201,12 @@ impl Bench {
             let (status, v) = self.read(Role::Landlord, *m, "end", value).await;
             assert_eq!(status, 200, "{v}");
         }
-        self.ok("PUT", "/period", json!({ "end_on": "2027-12-31", "water_invoice": "700", "paid_override": null })).await;
+        self.rate(None, "2027-01-01", 12, "700").await;
         meters
+    }
+
+    async fn rate(&self, cost: Option<i64>, from: &str, every: i32, amount: &str) -> Value {
+        self.ok("POST", "/rates", json!({ "cost_id": cost, "from_on": from, "every": every, "amount": amount })).await
     }
 
     async fn bill(&self) -> Value {
@@ -220,7 +225,8 @@ async fn tenant_reaches_nothing_of_the_landlord(pool: PgPool) {
         ("POST", "/setup"), ("PUT", "/settings"), ("PUT", "/tenancy"), ("POST", "/tenancy"), ("PUT", "/period"),
         ("POST", "/rooms"), ("PUT", "/rooms/1"), ("DELETE", "/rooms/1"), ("POST", "/rooms/1/keep"), ("POST", "/rooms/1/meters"), ("PUT", "/meters/1"),
         ("DELETE", "/meters/1"), ("POST", "/meters/1/swap"), ("POST", "/costs"), ("PUT", "/costs/1"), ("DELETE", "/costs/1"),
-        ("POST", "/corrections"), ("DELETE", "/corrections/1"), ("PUT", "/down-payments"), ("POST", "/holds/1"),
+        ("POST", "/rates"), ("DELETE", "/rates/1"), ("POST", "/energy-readings"), ("DELETE", "/energy-readings/1"),
+        ("PUT", "/prices"), ("DELETE", "/prices/2027-01-01"), ("POST", "/corrections"), ("DELETE", "/corrections/1"), ("PUT", "/down-payments"), ("POST", "/holds/1"),
         ("POST", "/energy"), ("GET", "/entities"), ("PUT", "/entities"), ("POST", "/bill"), ("GET", "/bill/draft"),
     ] {
         assert_eq!(b.call(Role::Tenant, method, path, json!({})).await.0, 404, "{method} {path}");
@@ -238,7 +244,7 @@ async fn tenant_reaches_nothing_of_the_landlord(pool: PgPool) {
     }
     let own = b.state(Role::Tenant).await;
     assert!(own["meters"].as_array().unwrap().iter().all(|m| m["party"] == "tenant"));
-    for key in ["settings", "costs", "rooms", "missing", "holds", "preview"] {
+    for key in ["settings", "costs", "water", "energy_readings", "prices", "rooms", "missing", "holds", "preview"] {
         assert!(own.get(key).is_none(), "{key}");
     }
     assert_eq!(own["down_payment"]["current"], "100");
@@ -253,7 +259,9 @@ async fn tenant_reaches_nothing_of_the_landlord(pool: PgPool) {
 async fn bill_closes_the_period_and_opens_the_next(pool: PgPool) {
     let b = Bench::new(pool).await;
     b.ready().await;
-    b.ok("POST", "/costs", json!({ "name": "Müll", "amount": "50", "key": "Personen", "tenant_units": "2", "total_units": "5" })).await;
+    b.ok("POST", "/costs", json!({ "name": "Müll", "key": "Personen", "tenant_units": "2", "total_units": "5" })).await;
+    let waste = b.state(Role::Landlord).await["costs"][0]["id"].as_i64();
+    b.rate(waste, "2027-01-01", 12, "50").await;
     let request = b.bill().await;
     let (first, second) = tokio::join!(
         b.call(Role::Landlord, "POST", "/bill", request.clone()),
@@ -276,7 +284,8 @@ async fn bill_closes_the_period_and_opens_the_next(pool: PgPool) {
     assert_eq!(state["period"]["end_on"], "2028-12-31");
     assert_eq!(state["down_payment"]["current"], "100");
     assert_eq!(state["down_payment"]["next"], json!({ "from": "2028-02-01", "amount": "120" }));
-    assert_eq!(state["costs"][0]["amount"], Value::Null);
+    // the amount holds until a new one comes
+    assert_eq!(state["costs"][0]["amount"], "50.00");
     for m in state["meters"].as_array().unwrap() {
         assert_eq!(m["readings"].as_array().unwrap().len(), 1);
         assert_eq!(m["readings"][0]["carried"], true);
@@ -365,7 +374,7 @@ async fn readings_are_checked(pool: PgPool) {
     assert_eq!(state["meters"][0]["readings"][1]["value"], "21.5");
     assert_eq!(state["meters"][0]["readings"][1]["entered_by"], "Jörg");
     // only harmless names reach the storage
-    assert!(b.dav.lock().unwrap().files.keys().all(|f| f.starts_with("2027-01-01_2027-12-31/Fotos/Bad___Gäste_Kaltwasser_") && f.matches('/').count() == 2));
+    assert!(b.dav.lock().unwrap().files.keys().all(|f| f.starts_with("20270101_20271231/Fotos/20270101_20271231_Bad___Gäste_Kaltwasser_") && f.matches('/').count() == 2));
 }
 
 #[sqlx::test]
@@ -385,7 +394,7 @@ async fn swapped_and_retired_meters(pool: PgPool) {
     for (meter, value) in m.iter().zip(["3", "20", "50", "40"]) {
         assert_eq!(b.read(Role::Landlord, *meter, "end", value).await.0, 200);
     }
-    b.ok("PUT", "/period", json!({ "end_on": "2027-12-31", "water_invoice": "700" })).await;
+    b.rate(None, "2027-01-01", 12, "700").await;
     b.ok("POST", "/bill", b.bill().await).await;
     let state = b.state(Role::Landlord).await;
     assert_eq!(state["bills"][0]["figures"]["tenant_water"]["cold"], "8");
@@ -452,7 +461,7 @@ async fn new_tenants_see_nothing_of_the_old_ones(pool: PgPool) {
     for (meter, value) in m.iter().zip(["40", "30", "60", "50"]) {
         assert_eq!(b.read(Role::Landlord, *meter, "end", value).await.0, 200);
     }
-    b.ok("PUT", "/period", json!({ "end_on": "2028-12-31", "water_invoice": "700" })).await;
+    b.rate(None, "2028-01-01", 12, "700").await;
     let mut request = b.bill().await;
     request["from"] = json!("2029-02-01");
     b.ok("POST", "/bill", request).await;
@@ -588,7 +597,102 @@ async fn entities_are_chosen_in_the_panel(pool: PgPool) {
     b.ok("PUT", "/entities", json!({})).await;
     let s = b.state(Role::Landlord).await;
     assert_eq!(s["settings"]["landlord"]["name"], "Neu");
-    for name in ["Strompreis", "Stromzähler der Heizung", "Stromzähler des Warmwassers"] {
-        assert!(s["missing"].as_array().unwrap().contains(&json!(format!("{name} in den Einstellungen"))), "{name}");
+    // everything switched off: nothing to set up, the bill goes without electricity
+    let settings_missing = |s: &Value| s["missing"].as_array().unwrap().iter().filter(|m| m.as_str().unwrap().ends_with("in den Einstellungen")).count();
+    assert_eq!(settings_missing(&s), 0, "{}", s["missing"]);
+    // read by hand with the price switched off: the price is missing
+    b.ok("PUT", "/entities", json!({ "price_off": true, "manual": ["heating"] })).await;
+    let s = b.state(Role::Landlord).await;
+    assert!(s["missing"].as_array().unwrap().contains(&json!("Strompreis in den Einstellungen")), "{}", s["missing"]);
+    // an entity switches the price back on
+    b.ok("PUT", "/entities", json!({ "price": "sensor.preis", "price_off": true })).await;
+    assert_eq!(b.state(Role::Landlord).await["settings"]["entities"]["price_off"], false);
+}
+
+#[sqlx::test]
+async fn amounts_hold_until_a_new_one(pool: PgPool) {
+    let b = Bench::new(pool).await;
+    let m = b.setup().await;
+    b.starts(&m).await;
+    b.push("1000", "100", "0.30").await;
+    b.push("1400", "300", "0.30").await;
+    b.at("2028-01-05");
+    for (meter, value) in m.iter().zip(["30", "20", "50", "40"]) {
+        assert_eq!(b.read(Role::Landlord, *meter, "end", value).await.0, 200);
     }
+    // the water works bill monthly, from July on more
+    b.rate(None, "2027-07-01", 1, "60").await;
+    assert_eq!(b.state(Role::Landlord).await["missing"], json!(["Betrag für Wasser und Abwasser vom 01.01.2027 bis 30.06.2027"]));
+    b.rate(None, "2027-01-01", 1, "50").await;
+    let bad = json!({ "cost_id": null, "from_on": "2027-01-01", "every": 2, "amount": "1" });
+    assert_eq!(b.call(Role::Landlord, "POST", "/rates", bad).await.0, 422);
+
+    let state = b.state(Role::Landlord).await;
+    assert_eq!(state["missing"], json!([]));
+    assert_eq!(state["water"]["amount"], "660.00");
+    // heating 120, hot water 15, water 660 * 30/100
+    assert_eq!(state["preview"]["figures"]["total"], "333.00");
+
+    b.ok("POST", "/bill", b.bill().await).await;
+    // still 60 a month, nothing to enter
+    let state = b.state(Role::Landlord).await;
+    assert_eq!(state["water"]["amount"], "720.00");
+    assert_eq!(state["water"]["gaps"], json!([]));
+    let rates = state["water"]["rates"].as_array().unwrap();
+    // billed amounts stay, a new one starts in the open period
+    let old = rates.iter().find(|r| r["from_on"] == "2027-01-01").unwrap()["id"].clone();
+    assert_eq!(b.call(Role::Landlord, "DELETE", &format!("/rates/{old}"), json!({})).await.0, 409);
+    let early = json!({ "cost_id": null, "from_on": "2027-12-01", "every": 3, "amount": "200" });
+    assert_eq!(b.call(Role::Landlord, "POST", "/rates", early).await.0, 422);
+    b.rate(None, "2028-04-01", 3, "200").await;
+    assert_eq!(b.state(Role::Landlord).await["water"]["amount"], "780.00"); // 3 * 60 + 3 * 200
+}
+
+#[sqlx::test]
+async fn electricity_read_by_hand(pool: PgPool) {
+    let b = Bench::new(pool).await;
+    let m = b.setup().await;
+    b.starts(&m).await;
+    let both = json!({ "heating": ["sensor.h"], "manual": ["heating"] });
+    assert_eq!(b.call(Role::Landlord, "PUT", "/entities", both).await.0, 422);
+    b.ok("PUT", "/entities", json!({ "manual": ["heating", "hot_water"] })).await;
+    let missing = b.state(Role::Landlord).await["missing"].clone();
+    for text in ["Anfangsstand Stromzähler Heizung", "Endstand Stromzähler Warmwasser", "Strompreis für abgelesene Stromzähler ab 01.01.2027"] {
+        assert!(missing.as_array().unwrap().contains(&json!(text)), "{text}: {missing}");
+    }
+    assert!(!missing.as_array().unwrap().iter().any(|m| m.as_str().unwrap().ends_with("in den Einstellungen")), "{missing}");
+
+    let read = async |source: &str, kind: &str, day: Option<&str>, value: &str| {
+        b.call(Role::Landlord, "POST", "/energy-readings", json!({ "source": source, "kind": kind, "day": day, "value": value })).await.0
+    };
+    assert_eq!(read("household", "start", None, "1").await, 422);
+    assert_eq!(read("heating", "start", None, "1000").await, 200);
+    assert_eq!(read("hot_water", "start", None, "100").await, 200);
+    let price = async |from: &str, price: &str| b.call(Role::Landlord, "PUT", "/prices", json!({ "from_on": from, "price": price })).await.0;
+    assert_eq!(price("2027-07-01", "0.30").await, 422);
+    assert_eq!(price("2026-05-01", "0.30").await, 200);
+    assert_eq!(price("2027-07-02", "0.40").await, 200);
+    assert_eq!(b.state(Role::Landlord).await["prices"][0]["from"], "2027-01-01");
+    assert_eq!(read("heating", "interim", Some("2027-07-02"), "1100").await, 200);
+    assert_eq!(read("heating", "interim", Some("2027-08-01"), "900").await, 422);
+    assert_eq!(read("heating", "interim", Some("2028-08-01"), "1200").await, 422);
+
+    b.at("2028-01-05");
+    for (meter, value) in m.iter().zip(["30", "20", "50", "40"]) {
+        assert_eq!(b.read(Role::Landlord, *meter, "end", value).await.0, 200);
+    }
+    b.rate(None, "2027-01-01", 12, "700").await;
+    assert_eq!(read("heating", "end", None, "1283").await, 200);
+    assert_eq!(read("hot_water", "end", None, "300").await, 200);
+    let state = b.state(Role::Landlord).await;
+    assert_eq!(state["missing"], json!([]));
+    // heating 100 kWh at 0.30 and 183 at 0.40, hot water 200 over the year: 70.03 * 10/40, water 210
+    assert_eq!(state["preview"]["figures"]["lines"][0]["share"], "103.20");
+    assert_eq!(state["preview"]["figures"]["total"], "330.71");
+    assert_eq!(state["energy"]["monthly"].as_object().unwrap().len(), 12);
+
+    b.ok("POST", "/bill", b.bill().await).await;
+    let state = b.state(Role::Landlord).await;
+    let carried: Vec<_> = state["energy_readings"].as_array().unwrap().iter().map(|r| (r["source"].clone(), r["value"].clone(), r["carried"].clone())).collect();
+    assert_eq!(carried, [(json!("heating"), json!("1283"), json!(true)), (json!("hot_water"), json!("300"), json!(true))]);
 }

@@ -30,7 +30,7 @@ _LOGGER = logging.getLogger(__name__)
 
 PANEL = "nebenkosten"
 INTERVAL = timedelta(minutes=1)
-SOURCES = ("heating", "hot_water", "household", "landlord")
+SOURCES = ("heating", "hot_water", "household", "landlord", "pump")
 
 FORWARD_REQUEST = ("Content-Type", "If-None-Match")
 FORWARD_RESPONSE = (
@@ -227,21 +227,20 @@ class Reporter:
             response.raise_for_status()
             entities = await response.json()
 
-        wanted = [(source, entity) for source in SOURCES for entity in entities.get(source, [])]
-        if not wanted or not entities.get("price"):
+        # the price drives the whole bill, also for meters read by hand, so send it even without sensors
+        if not entities.get("price"):
             return None
         price_state = self._hass.states.get(entities["price"])
         price = _number(price_state)
         if price is None:
             return f"Electricity price {entities['price']} has no value, meter values wait"
 
+        wanted = [(source, entity) for source in SOURCES for entity in entities.get(source, [])]
         values = []
         for source, entity in wanted:
             state = self._hass.states.get(entity)
             if (value := _number(state)) is not None:
                 values.append({"source": source, "entity": entity, "value": value, "unit": _unit(state)})
-        if not values:
-            return None
         async with self._service.request(
             "POST", "/energy", json={"price": price, "price_unit": _unit(price_state), "values": values}
         ) as response:

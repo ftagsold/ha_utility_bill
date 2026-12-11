@@ -8,6 +8,15 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
+/// Tenant's share of the water bill for the preview: half until the first bill shows the real
+/// split, then the measured share of last year. The bill itself stays strictly by consumption.
+fn water_preview_share(previous: Option<&calc::Figures>) -> Decimal {
+    match previous {
+        Some(f) if f.house_water.sum() > Decimal::ZERO => f.tenant_water.sum() / f.house_water.sum(),
+        _ => Decimal::new(5, 1),
+    }
+}
+
 async fn bills(c: &Context, db: &mut PgConnection, tenancy: Option<i32>) -> Result<Vec<Value>> {
     let rows: Vec<_> = db::bills(db).await?
         .into_iter()
@@ -32,6 +41,7 @@ async fn bills(c: &Context, db: &mut PgConnection, tenancy: Option<i32>) -> Resu
                 "monthly": b.monthly.0,
                 "down_payment": b.down_payment.0,
                 "comparison": comparison,
+                "landlord_file": c.role == Role::Landlord && b.landlord_file_id.is_some(),
             })
         })
         .collect())
@@ -56,6 +66,8 @@ pub async fn get(State(c): State<Context>) -> Result<Json<Value>> {
     if landlord {
         state["settings"] = json!(db::settings(db).await?);
         state["seen"] = json!(db::seen(db).await?);
+        // filled below once there is a period; the settings page reads it either way
+        state["meters"] = json!([]);
     }
     let (Some(period), Some(tenancy)) = (db::period(db).await?, tenancy) else {
         return Ok(Json(state));
@@ -73,19 +85,28 @@ pub async fn get(State(c): State<Context>) -> Result<Json<Value>> {
     let heating = billing::energy(db, &period, "heating").await?;
     let hot_water = billing::energy(db, &period, "hot_water").await?;
     let household = billing::household(db, &period).await?;
-    // share of the last bill, the real one is known only after the readings
-    let share = db::bills(db).await?
+    let heating_pump = billing::optional(db, &period, "heating_pump").await?;
+    let circulation_pump = billing::optional(db, &period, "circulation_pump").await?;
+    let cost_of = |e: &Option<calc::Energy>| e.as_ref().map_or(Decimal::ZERO, |e| e.total_cost());
+    // the circulators count like the line they belong to
+    let heat_cost = heating.total_cost() + cost_of(&heating_pump);
+    let hw_cost = hot_water.total_cost() + cost_of(&circulation_pump);
+    // the last bill of these tenants, the real split is known only after the readings
+    let previous_bill = db::bills(db).await?
         .into_iter()
         .next()
         .filter(|b| landlord || b.tenancy_id == tenancy.id)
-        .map(|b| b.figures.0.tenant_water.warm / b.figures.0.house_water.warm);
-    let so_far = heating.total_cost()
+        .map(|b| b.figures.0);
+    let share = previous_bill.as_ref().map(|f| f.tenant_water.warm / f.house_water.warm);
+    let so_far = heat_cost
         + household.as_ref().map_or(Decimal::ZERO, |e| e.total_cost())
-        + share.map_or(Decimal::ZERO, |s| s * hot_water.total_cost());
+        + share.map_or(Decimal::ZERO, |s| s * hw_cost);
     state["energy"] = json!({
         "heating": { "kwh": heating.total_kwh(), "cost": calc::cents(heating.total_cost()) },
         "hot_water": { "kwh": hot_water.total_kwh(), "cost": calc::cents(hot_water.total_cost()), "share": share },
         "household": household.as_ref().map(|e| json!({ "kwh": e.total_kwh(), "cost": calc::cents(e.total_cost()) })),
+        "heating_pump": heating_pump.as_ref().map(|e| json!({ "kwh": e.total_kwh(), "cost": calc::cents(e.total_cost()) })),
+        "circulation_pump": circulation_pump.as_ref().map(|e| json!({ "kwh": e.total_kwh(), "cost": calc::cents(e.total_cost()) })),
         "monthly": billing::monthly(db, &period).await?,
         "cost_so_far": calc::cents(so_far),
         "paid_so_far": calc::down_payments_due(&payments, period.start_on, until),
@@ -125,13 +146,56 @@ pub async fn get(State(c): State<Context>) -> Result<Json<Value>> {
         "open": today >= opens,
         "ended": today > period.end_on,
     });
+    // what each fixed cost is now, and what the tenants pay for it in an average month
+    let rates = db::rates(db).await?;
+    let mut fixed = vec![];
+    for c in db::costs(db, period.id).await? {
+        let Some(now) = db::rates_of(&rates, Some(c.uid)).into_iter().filter(|r| r.from <= today).max_by_key(|r| r.from) else { continue };
+        let monthly = now.amount / Decimal::from(now.every) * c.tenant_units / c.total_units;
+        fixed.push(json!({ "name": c.name, "key": c.key, "tenant_units": c.tenant_units, "total_units": c.total_units, "rate": now, "monthly": calc::cents(monthly) }));
+    }
+    // water is split by consumption, not by units; the preview shows the tenant's share
+    if let Some(now) = db::rates_of(&rates, None).into_iter().filter(|r| r.from <= today).max_by_key(|r| r.from) {
+        let share = water_preview_share(previous_bill.as_ref());
+        let monthly = now.amount / Decimal::from(now.every) * share;
+        fixed.push(json!({
+            "name": "Wasser", "water": true, "share": share,
+            "estimated": previous_bill.is_none(), "rate": now, "monthly": calc::cents(monthly),
+        }));
+    }
+    state["fixed"] = json!(fixed);
+
     if landlord {
-        state["period"]["water_invoice"] = json!(period.water_invoice);
         state["period"]["paid_override"] = json!(period.paid_override);
+        let rates = db::rates(db).await?;
+        // what each cost has: its amounts, their sum in the period and the days still without one
+        let billed = |cost: Option<uuid::Uuid>| {
+            let own = db::rates_of(&rates, cost);
+            json!({
+                "rates": rates.iter().filter(|r| r.cost_uid == cost).collect::<Vec<_>>(),
+                "amount": (!own.is_empty()).then(|| calc::cents(calc::charged(&own, period.start_on, period.end_on))),
+                "gaps": calc::uncharged(&own, period.start_on, period.end_on).filter(|_| !own.is_empty()).into_iter().collect::<Vec<_>>(),
+            })
+        };
+        state["water"] = billed(None);
+        // a cost that has a correction or appears in a bill can no longer be deleted
+        let corr_targets: Vec<String> = sqlx::query_scalar("select target from correction where period_id = $1").bind(period.id).fetch_all(&mut *db).await?;
+        let billed_ids: Vec<String> = sqlx::query_scalar("select l->>'id' from bill, jsonb_array_elements(figures -> 'lines') l").fetch_all(&mut *db).await?;
+        state["costs"] = db::costs(db, period.id).await?
+            .iter()
+            .map(|c| {
+                let mut value = json!(c);
+                value.as_object_mut().expect("a cost is an object").extend(billed(Some(c.uid)).as_object().expect("an object").clone());
+                let target = format!("fixed:{}", c.uid);
+                value["deletable"] = json!(!corr_targets.contains(&target) && !billed_ids.contains(&target));
+                value
+            })
+            .collect();
+        state["energy_readings"] = json!(db::energy_readings(db, period.id).await?);
+        state["prices"] = json!(db::prices(db).await?);
         let rooms: Vec<(i32, String, String, i32, bool)> =
             sqlx::query_as("select id, name, party, position, retired from room where not hidden order by party desc, position, id").fetch_all(&mut *db).await?;
         state["rooms"] = rooms.iter().map(|(id, name, party, position, retired)| json!({ "id": id, "name": name, "party": party, "position": position, "retired": retired })).collect();
-        state["costs"] = json!(db::costs(db, period.id).await?);
         state["corrections"] = json!(db::corrections(db, period.id).await?);
         state["holds"] = json!(db::holds(db).await?);
         let own = billing::energy(db, &period, "landlord").await?;
@@ -148,30 +212,56 @@ pub async fn get(State(c): State<Context>) -> Result<Json<Value>> {
             };
         }
         state["missing"] = json!(missing);
+        state["warnings"] = json!(billing::warnings(db, &period).await?);
     }
 
     // exact once everything is in, a forecast before that
     let complete = if today > period.end_on { billing::figures(db, &period, &tenancy).await.ok() } else { None };
     let previous = db::bills(db).await?.into_iter().next().filter(|b| b.tenancy_id == tenancy.id).map(|b| b.figures.0);
     let costs = db::costs(db, period.id).await?;
+    let rates = db::rates(db).await?;
+    // amounts hold until a new one comes, so the whole period is known
+    let expected = |cost| {
+        let own = db::rates_of(&rates, cost);
+        (!own.is_empty()).then(|| calc::charged(&own, period.start_on, period.end_on))
+    };
     let ids: Vec<String> = costs.iter().map(|c| format!("fixed:{}", c.uid)).collect();
     let fixed: Vec<Fixed> = costs
         .iter()
         .zip(&ids)
-        .map(|(c, id)| Fixed { id, share: c.amount.map(|a| a * c.tenant_units / c.total_units) })
+        .map(|(c, id)| Fixed { id, share: expected(Some(c.uid)).map(|a| a * c.tenant_units / c.total_units) })
         .collect();
     state["estimate"] = json!(estimate(&Running {
         start: period.start_on,
         end: period.end_on,
         today,
         current: calc::down_payment_at(&payments, month),
-        heating: heating.total_cost(),
-        hot_water: hot_water.total_cost(),
+        heating: heat_cost,
+        hot_water: hw_cost,
         household: household.as_ref().map(|e| e.total_cost()),
-        water_invoice: period.water_invoice,
+        water_invoice: expected(None),
         fixed: &fixed,
         previous: previous.as_ref(),
         complete: complete.as_ref(),
     }));
     Ok(Json(state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calc::{calculate, tests::sample};
+
+    #[test]
+    fn water_share_is_half_without_a_previous_bill() {
+        assert_eq!(water_preview_share(None), Decimal::new(5, 1));
+    }
+
+    #[test]
+    fn water_share_follows_last_year() {
+        let last = calculate(sample()).unwrap();
+        let expected = last.tenant_water.sum() / last.house_water.sum();
+        assert!(expected > Decimal::ZERO);
+        assert_eq!(water_preview_share(Some(&last)), expected);
+    }
 }

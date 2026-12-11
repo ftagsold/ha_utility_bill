@@ -27,6 +27,10 @@ export interface Meter {
   digits: number;
   decimals: number;
   retired: boolean;
+  main?: boolean;
+  main_id?: number | null;
+  entity?: string | null;
+  main_split?: Split;
   readings: Reading[];
 }
 export type Party = "landlord" | "tenant";
@@ -47,23 +51,38 @@ export interface Figures {
   paid: string;
   balance: string;
   input: { start: string; end: string };
+  /** Missing in old bills. */
+  differences?: Difference[];
 }
+export interface Difference { id: string; name: string; unit: string; total: string; measured: string; difference: string; tenant: string; tenant_cost: string; scaled: boolean }
 export interface Bill {
   id: number;
   label: string;
   figures: Figures;
   comparison: { costs: Change[]; usage: Change[]; total: Change; per_day: boolean } | null;
   down_payment: { old: string; new: string; from: string };
+  landlord_file?: boolean;
 }
-export interface Cost { id: number; name: string; amount: string | null; key: string; tenant_units: string; total_units: string }
+/** Amount per month, quarter or year, valid until a later one. */
+export interface Rate { id: number; cost_uid: string | null; from_on: string; every: 1 | 3 | 12; amount: string }
+/** Amounts of one cost, their sum in the period, and days at its start without any. */
+/** A fixed cost as it is now, with the tenants' part of an average month. */
+export interface Fixed { name: string; key?: string; tenant_units?: string; total_units?: string; rate: { from: string; every: 1 | 3 | 12; amount: string }; monthly: string; water?: boolean; share?: string; estimated?: boolean }
+export const intervals: [string, string][] = [["1", "monatlich"], ["3", "vierteljährlich"], ["12", "jährlich"]];
+export const interval = (every: number) => intervals.find(([v]) => v === String(every))?.[1] ?? "";
+export interface Billed { rates: Rate[]; amount: string | null; gaps: [string, string][] }
+export interface Cost extends Billed { id: number; uid: string; name: string; key: string; tenant_units: string; total_units: string; deletable?: boolean }
+export interface EnergyReading { id: number; source: Source; kind: "start" | "interim" | "end"; day: string | null; value: string; carried: boolean; entered_by: string; entered_at: string }
 export interface Room { id: number; name: string; party: Party; position: number; retired: boolean }
 export interface Address { name: string; lines: string[]; salutation: string }
+export interface Split { tenant_units: string; total_units: string }
 export interface Settings {
   landlord: { name: string; lines: string[]; iban: string };
   entities: Entities;
+  pump_split: Split;
 }
-export type Source = "heating" | "hot_water" | "household" | "landlord";
-export type Entities = { price: string } & Record<Source, string[]>;
+export type Source = "heating" | "hot_water" | "household" | "landlord" | "pump" | "heating_pump" | "circulation_pump";
+export type Entities = { price: string; price_off: boolean; manual: Source[] } & Record<Source, string[]>;
 export type HassEntity = Hass["states"][string];
 interface Usage { kwh: string; cost: string }
 export interface State {
@@ -73,22 +92,28 @@ export interface State {
   bills: Bill[];
   period: {
     id: number; start_on: string; end_on: string; label: string; opens_on: string; open: boolean; ended: boolean;
-    water_invoice?: string | null; paid_override?: string | null;
+    paid_override?: string | null;
   } | null;
   down_payment: { current: string; next: { from: string; amount: string } | null; all: { from: string; amount: string }[] | null };
   energy: {
     heating: Usage; hot_water: Usage & { share: string | null }; household: Usage | null; landlord?: { kwh: string };
+    heating_pump?: Usage | null; circulation_pump?: Usage | null;
     monthly: Record<string, string>; cost_so_far: string; paid_so_far: string;
   };
   meters: Meter[];
+  fixed: Fixed[];
   // landlord only
   settings: Settings;
   seen: { source: Source; entity: string; seen: string }[];
   rooms: Room[];
   costs: Cost[];
-  corrections: { id: number; source: string; kwh: string; cost: string; note: string }[];
+  water: Billed;
+  energy_readings: EnergyReading[];
+  prices: { from: string; price: string }[];
+  corrections: { id: number; target: string; kwh: string; cost: string; note: string }[];
   holds: { id: number; source: string; entity: string; raw: string; last: string; since: string }[];
   missing: string[];
+  warnings: string[];
   estimate: { total: string; monthly: string; verdict: "too_low" | "fits" | "too_high" } | null;
   preview: { suggestion?: string; figures?: Figures; error?: string } | null;
 }
@@ -155,6 +180,9 @@ export const date = (day: string): string => local(day).toLocaleDateString("de-D
 export const dayMonth = (day: string): string => local(day).toLocaleDateString("de-DE", { day: "numeric", month: "long" });
 export const month = (day: string): string => local(day).toLocaleDateString("de-DE", { month: "long", year: "numeric" });
 export const monthLetter = (day: string): string => local(day).toLocaleDateString("de-DE", { month: "narrow" });
+
+/** 01.03.2027, for lists of dates. */
+export const short = (day: string): string => local(day).toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" });
 
 /** First of the month, some months later. */
 export function firstOfMonth(day: string, later: number): string {

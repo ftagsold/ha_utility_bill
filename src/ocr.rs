@@ -212,7 +212,7 @@ mod tests {
     use rust_decimal::dec;
 
     fn meter() -> Meter {
-        Meter { id: 1, room_id: 1, room: "Bad".into(), party: "tenant".into(), water: "cold".into(), name: String::new(), label: String::new(), suffix: String::new(), digits: 5, decimals: 3, retired: false }
+        Meter { id: 1, room_id: Some(1), room: "Bad".into(), party: "tenant".into(), water: "cold".into(), name: String::new(), label: String::new(), suffix: String::new(), digits: 5, decimals: 3, retired: false, main: false, entity: None, main_split: None, main_id: None }
     }
 
     fn guess(digits: &str, agreement: f32) -> Guess {

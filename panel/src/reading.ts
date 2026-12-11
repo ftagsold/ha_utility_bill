@@ -37,7 +37,7 @@ export class ReadingView extends LitElement {
   static properties = {
     meter: { attribute: false }, kind: {}, progress: {}, api: { attribute: false }, open: { type: Boolean },
     photo: { state: true }, frame: { state: true }, value: { state: true }, guess: { state: true }, high: { state: true },
-    looking: { state: true }, live: { state: true }, cameras: { state: true }, saving: { state: true }, error: { state: true }, stored: { state: true }, storedError: { state: true }, redo: { state: true },
+    looking: { state: true }, live: { state: true }, cameras: { state: true }, saving: { state: true }, error: { state: true }, stored: { state: true }, storedError: { state: true }, redo: { state: true }, busy: { state: true },
   };
   declare meter: Meter;
   declare kind: "start" | "end";
@@ -56,6 +56,8 @@ export class ReadingView extends LitElement {
   declare stored: string | null;
   declare storedError: string;
   declare redo: boolean;
+  /** Decoding and shrinking the chosen photo, before the frame shows. */
+  declare busy: boolean;
 
   /** Picture of the webcam is on screen. */
   declare live: boolean;
@@ -88,6 +90,7 @@ export class ReadingView extends LitElement {
     this.high = false;
     this.looking = "no";
     this.saving = false;
+    this.busy = false;
     this.error = "";
     this.canvas = null;
     this.typed = false;
@@ -127,9 +130,11 @@ export class ReadingView extends LitElement {
     const file = input.files?.[0];
     input.value = "";
     if (!file) return;
+    this.busy = true;
     try {
       await this.use(await load(file));
     } catch (e) {
+      this.busy = false;
       this.error = (e as Error).message;
     }
   }
@@ -210,9 +215,11 @@ export class ReadingView extends LitElement {
     canvas.width = Math.round(video.videoWidth * scale);
     canvas.height = Math.round(video.videoHeight * scale);
     canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
+    this.busy = true;
     try {
       await this.use(canvas);
     } catch (e) {
+      this.busy = false;
       this.error = (e as Error).message;
     }
   }
@@ -405,7 +412,16 @@ export class ReadingView extends LitElement {
           <div class="row small muted" style="gap:6px"><span class="dot ${this.meter.water}"></span>${this.meter.label}, ${this.kind === "start" ? "Anfangsstand" : "Endstand"}</div></div>
         <span class="small muted">${this.progress}</span>
       </div>
-      ${this.live ? this.webcam() : this.photo ? this.editor() : existing && !this.redo ? this.saved(existing) : this.empty()}`;
+      ${this.busy ? this.working() : this.live ? this.webcam() : this.photo ? this.editor() : existing && !this.redo ? this.saved(existing) : this.empty()}`;
+  }
+
+  /** Decoding a phone photo can take a moment; say so instead of looking stuck. */
+  private working() {
+    return html`<section class="card center" aria-live="polite">
+      <span class="check" style="background:var(--tint);color:var(--accent)">${icon("camera")}</span>
+      <h2>Foto wird verarbeitet …</h2>
+      <p class="muted">Einen Moment bitte.</p>
+    </section>`;
   }
 
   private empty() {

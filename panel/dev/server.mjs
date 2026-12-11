@@ -1,7 +1,8 @@
 // Development only: stands in for Home Assistant and WebDAV.
 // node panel/dev/server.mjs <landlord.sock> <tenant.sock>   then open http://127.0.0.1:8199/?role=tenant
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { dirname, join, normalize } from "node:path";
 
 const sockets = { landlord: process.argv[2], tenant: process.argv[3] };
 const theme = {
@@ -35,17 +36,42 @@ p.addEventListener("hass-notification", (e) => alert(e.detail.message));
 document.body.append(p);
 </script>`;
 
+// WebDAV in memory, or in DAV_DIR so photos and PDFs survive a restart
+const store = process.env.DAV_DIR;
 const files = new Map();
 const folders = new Set(["/dav"]);
+const onDisk = (url) => {
+  const path = normalize(join(store, decodeURIComponent(url)));
+  if (!path.startsWith(normalize(store))) throw new Error("outside");
+  return path;
+};
+const dav = {
+  mkcol: (url) => {
+    if (!store) { const had = folders.has(url); folders.add(url); return !had; }
+    try { mkdirSync(onDisk(url)); return true; } catch { return false; }
+  },
+  put: (url, body) => {
+    if (!store) return files.set(url, body);
+    mkdirSync(dirname(onDisk(url)), { recursive: true });
+    writeFileSync(onDisk(url), body);
+  },
+  get: (url) => {
+    if (!store) return files.get(url);
+    try { return readFileSync(onDisk(url)); } catch { return undefined; }
+  },
+  delete: (url) => (store ? rmSync(onDisk(url), { recursive: true, force: true }) : files.delete(url)),
+};
 http.createServer((req, res) => {
   const [, first] = req.url.split("/");
   if (first === "dav") {
     const chunks = [];
     req.on("data", (c) => chunks.push(c)).on("end", () => {
-      if (req.method === "MKCOL") { res.statusCode = folders.has(req.url) ? 405 : 201; folders.add(req.url); return res.end(); }
-      if (req.method === "PUT") { files.set(req.url, Buffer.concat(chunks)); res.statusCode = 201; return res.end(); }
-      res.statusCode = files.has(req.url) ? 200 : 404;
-      res.end(files.get(req.url));
+      if (req.method === "MKCOL") { res.statusCode = dav.mkcol(req.url) ? 201 : 405; return res.end(); }
+      if (req.method === "PUT") { dav.put(req.url, Buffer.concat(chunks)); res.statusCode = 201; return res.end(); }
+      if (req.method === "DELETE") { dav.delete(req.url); res.statusCode = 204; return res.end(); }
+      const body = dav.get(req.url);
+      res.statusCode = body ? 200 : 404;
+      res.end(body);
     });
   } else if (req.url.endsWith("/panel.js")) {
     // fresh from the build, without rebuilding the service
@@ -56,4 +82,4 @@ http.createServer((req, res) => {
     up.on("error", () => { res.statusCode = 502; res.end(); });
     req.pipe(up);
   } else { res.setHeader("content-type", "text/html"); res.end(page); }
-}).listen(Number(process.env.PORT ?? 8199), "127.0.0.1");
+}).listen(Number(process.env.PORT ?? 8199), process.env.HOST ?? "127.0.0.1");

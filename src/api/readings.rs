@@ -94,12 +94,12 @@ pub async fn add(State(c): State<Context>, User(user): User, mut form: Multipart
     };
 
     let id = Uuid::new_v4();
+    let dates = billing::folder(&period);
     let path = format!(
-        "{}/Fotos/{}_{}_{}_{}.jpg",
-        billing::folder(&period),
+        "{0}/Fotos/{0}_{1}_{2}_{3}.jpg",
+        dates,
         storage::file_name(&target.room),
         storage::file_name(&target.label),
-        c.app.today(),
         &id.to_string()[..8],
     );
     let hash = storage::sha256(&photo);

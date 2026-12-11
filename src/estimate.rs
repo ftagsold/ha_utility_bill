@@ -47,6 +47,7 @@ pub struct Running<'a> {
     pub heating: Decimal,
     pub hot_water: Decimal,
     pub household: Option<Decimal>,
+    /// Expected for the whole period, from the amounts entered.
     pub water_invoice: Option<Decimal>,
     pub fixed: &'a [Fixed<'a>],
     /// Last bill of the same tenants.

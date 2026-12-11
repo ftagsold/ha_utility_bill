@@ -77,7 +77,10 @@ impl Scale {
 
 /// Average price per kWh across all electricity of the bill.
 fn price(f: &Figures) -> Option<Decimal> {
-    let parts = [Some(&f.input.heating), Some(&f.input.hot_water), f.input.household.as_ref()];
+    let parts = [
+        Some(&f.input.heating), Some(&f.input.hot_water), f.input.household.as_ref(),
+        f.input.heating_pump.as_ref(), f.input.circulation_pump.as_ref(),
+    ];
     let kwh: Decimal = parts.iter().flatten().map(|e| e.total_kwh()).sum();
     let cost: Decimal = parts.iter().flatten().map(|e| e.total_cost()).sum();
     (kwh > Decimal::ZERO).then(|| (cost / kwh).round_dp(4))
@@ -116,6 +119,8 @@ pub fn compare(previous: &Figures, current: &Figures) -> Comparison {
         usage("heating", "Heizung", "kWh", |f| Some(f.input.heating.total_kwh())),
         usage("hot_water", "Warmwasser (ganzes Haus)", "kWh", |f| Some(f.input.hot_water.total_kwh())),
         usage("household", "Haushaltsstrom", "kWh", |f| f.input.household.as_ref().map(|e| e.total_kwh())),
+        usage("heating_pump", "Umwälzpumpe", "kWh", |f| f.input.heating_pump.as_ref().map(|e| e.total_kwh())),
+        usage("circulation_pump", "Zirkulationspumpe", "kWh", |f| f.input.circulation_pump.as_ref().map(|e| e.total_kwh())),
         usage("cold", "Kaltwasser", "m³", |f| Some(f.tenant_water.cold)),
         usage("warm", "Warmwasser", "m³", |f| Some(f.tenant_water.warm)),
     ];
@@ -212,7 +217,7 @@ mod tests {
         assert_eq!(cost(&c, "household").status, Status::New);
         assert_eq!(cost(&c, "household").percent, None);
         assert_eq!(cost(&c, "fixed:1").status, Status::Dropped);
-        let heating = cost(&c, "heating");
-        assert_eq!((heating.difference, heating.percent), (Some(dec!(900)), None));
+        // heating was switched off before, now it is back
+        assert_eq!(cost(&c, "heating").status, Status::New);
     }
 }

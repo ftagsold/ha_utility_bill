@@ -172,12 +172,41 @@ Mit freundlichen Grüßen
 )
 
 #text(8pt, fill: muted)[
-  Heizung: Die Wärmepumpe heizt nur Ihre Wohnung, der Strom dafür wird vollständig berechnet.
-  Warmwasser: Der Strom für das Warmwasser des Hauses wird nach dem gemessenen Warmwasser aufgeteilt.
+  #let has(id) = f.lines.any(l => l.id == id)
+  #if has("heating") [Heizung: Die Wärmepumpe heizt nur Ihre Wohnung, der Strom dafür wird vollständig berechnet.]
+  #if has("hot_water") [Warmwasser: Der Strom für das Warmwasser des Hauses wird nach dem gemessenen Warmwasser aufgeteilt.]
   Wasser und Abwasser: Die Rechnung des Versorgers wird nach dem gemessenen Wasser (kalt und warm) aufgeteilt.
+  #if f.input.at("heating_pump", default: none) != none [Der Strom der Umwälzpumpe gehört zur Heizung.]
+  #if f.input.at("circulation_pump", default: none) != none [Der Strom der Zirkulationspumpe gehört zum Warmwasser.]
 ]
 
-#let energies = (("Heizung", f.input.heating), ("Warmwasser", f.input.hot_water), ("Haushaltsstrom", f.input.household)).filter(e => e.at(1) != none)
+// total meters against their sub-meters: only what reaches the tenants
+#let diffs = f.at("differences", default: ()).filter(x => dec(x.tenant) > 0 or x.scaled)
+#if diffs.len() > 0 [
+  == Differenzen zwischen Gesamt- und Einzelzählern
+  #let digits(x) = if x.unit == "m³" { 3 } else { 0 }
+  #let amount(x, v) = num(v, digits: digits(x)) + " " + x.unit
+  #let part(x) = if dec(x.tenant_units) >= dec(x.total_units) { [voll] } else if dec(x.tenant_units) <= 0 { [keiner] } else [#units(x.tenant_units) von #units(x.total_units)]
+  #rows((1fr, auto, auto, auto, auto, auto, auto), (left, right, right, right, right, right, right),
+    ([Zähler], [Gesamtzähler], [Einzelzähler], [Differenz], [Ihr Anteil], [Ihre Menge], [Ihre Kosten]),
+    ..for x in diffs {
+      (text(weight: "medium", x.name), amount(x, x.total), amount(x, x.measured), amount(x, x.difference), part(x), amount(x, x.tenant), eur(x.tenant_cost))
+    },
+  )
+  #text(8pt, fill: muted)[
+    Ein Gesamtzähler misst auch, was kein Einzelzähler erfasst. Diese Differenz wird nach dem angegebenen Anteil verteilt.
+    #if diffs.any(x => x.id == "water" and dec(x.tenant) > 0) [Beim Wasser ist sie in »Wasser und Abwasser« enthalten.]
+    #if diffs.any(x => x.id == "pump" and dec(x.tenant) > 0) [Bei der Wärmepumpe ist sie die Zeile »Wärmepumpe (sonstiges)«, zum Beispiel Standby.]
+    #if diffs.any(x => x.scaled) [Wo die Einzelzähler mehr zeigen als der Gesamtzähler, wurden sie anteilig auf den Gesamtzähler gekürzt.]
+  ]
+]
+
+#let energies = (
+  ("Heizung", f.input.heating), ("Warmwasser", f.input.hot_water), ("Haushaltsstrom", f.input.household),
+  ("Umwälzpumpe (Heizung)", f.input.at("heating_pump", default: none)),
+  ("Zirkulationspumpe (Warmwasser)", f.input.at("circulation_pump", default: none)),
+// a switched-off meter has nothing to show
+).filter(e => e.at(1) != none and not (dec(e.at(1).kwh) == 0 and dec(e.at(1).cost) == 0 and e.at(1).corrections.len() == 0))
 == Strom
 #rows((1fr, auto, auto, auto), (left, right, right, right),
   ([Verwendung], [Verbrauch], [Durchschnittspreis], [Kosten]),
@@ -187,6 +216,7 @@ Mit freundlichen Grüßen
     for c in e.corrections { ([#name, Korrektur: #c.note], val(c.kwh, "kWh"), [], eur(c.cost)) }
   })
 
+#block(breakable: false)[
 == Ihre Wasserzähler
 #let kinds = (cold: "Kalt", warm: "Warm")
 #rows((1fr, auto, auto, auto, auto), (left, left, right, right, right),
@@ -198,9 +228,23 @@ Mit freundlichen Grüßen
   },
   table.cell(colspan: 4, text(weight: "semibold")[Ihr Verbrauch: Kaltwasser #num(f.tenant_water.cold, digits: 3) m³, Warmwasser #num(f.tenant_water.warm, digits: 3) m³]),
   text(weight: "semibold", num(dec(f.tenant_water.cold) + dec(f.tenant_water.warm), digits: 3) + " m³"),
+  ..{
+    let extra = diffs.filter(x => x.id == "water").fold(dec(0), (a, x) => a + dec(x.tenant))
+    if extra > 0 {
+      (table.cell(colspan: 4)[Dazu Ihr Anteil an der Differenz der Hauptwasserzähler], "+ " + num(extra, digits: 3) + " m³")
+    } else { () }
+  },
   table.cell(colspan: 4)[Ganzes Haus: Kaltwasser #num(f.house_water.cold, digits: 3) m³, Warmwasser #num(f.house_water.warm, digits: 3) m³],
   num(dec(f.house_water.cold) + dec(f.house_water.warm), digits: 3) + " m³",
+  // with main meters they decide the house total, not the sum of the room meters
+  ..{
+    let mains = f.input.at("main_water", default: ())
+    if mains.len() > 0 {
+      (table.cell(colspan: 4)[Laut Hauptwasserzähler, so abgerechnet], num(mains.fold(dec(0), (a, m) => a + dec(m.reading)), digits: 3) + " m³")
+    } else { () }
+  },
 )
+]
 
 // ---- statistics ----
 

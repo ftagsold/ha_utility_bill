@@ -1,7 +1,7 @@
 // Panel inside Home Assistant. Which side is shown depends on the instance it runs in.
 
 import { LitElement, html, nothing, css } from "lit";
-import { Api, date, dayMonth, endOf, entityName, entityValue, euro, kwh, month, number, parse, startOf, todo, usage, type Hass, type HassEntity, type Meter, type State } from "./lib";
+import { Api, date, dayMonth, endOf, entityName, entityValue, euro, interval, kwh, month, number, parse, plain, startOf, todo, usage, type Fixed, type Hass, type HassEntity, type Meter, type State } from "./lib";
 import * as landlord from "./landlord";
 import "./reading";
 import type { ReadingView } from "./reading";
@@ -15,6 +15,8 @@ export interface Field {
   value?: string;
   options?: [string, string][];
   optional?: boolean;
+  /** Free text, but these come up while typing. */
+  suggest?: string[];
 }
 interface Dialog {
   title: string;
@@ -22,6 +24,8 @@ interface Dialog {
   fields: Field[];
   confirm?: string;
   remove?: () => Promise<unknown>;
+  /** Rebuilds the fields when a select changes, so the form can depend on what was picked. */
+  rebuild?: (values: Record<string, string>) => Field[];
   submit: (values: Record<string, string>) => Promise<unknown>;
 }
 interface Picker {
@@ -31,8 +35,23 @@ interface Picker {
   first?: (e: HassEntity) => boolean;
   taken: string[];
   submit: (id: string) => Promise<unknown>;
+  /** What is chosen now, read fresh on every render. Shown on top. */
+  chosen?: () => string[];
+  /** Takes one of the chosen out again, never the last one. */
+  remove?: (id: string) => Promise<unknown>;
+  /** Picking adds and keeps the dialog open; otherwise picking closes it. */
+  multiple?: boolean;
 }
 type Tab = "settings" | "overview" | "readings" | "rooms" | "costs" | "bill" | "archive" | "now";
+
+/** Footer for the water line: split by consumption, so a share instead of units. */
+function waterNote(f: Fixed) {
+  const pct = Math.round(Number(f.share ?? 0) * 100);
+  const house = html`Haus ${euro(f.rate.amount)} ${interval(f.rate.every)}`;
+  return f.estimated
+    ? html`${house}, nach Verbrauch · Ihr Anteil ${pct} % (geschätzt, endgültig nach der ersten Abrechnung)`
+    : html`${house}, nach Verbrauch letztes Jahr · Ihr Anteil ${pct} %`;
+}
 
 const tabs: Record<string, [Tab, string][]> = {
   tenant: [["now", "Aktuell"], ["readings", "Ablesung"], ["archive", "Abrechnungen"]],
@@ -43,8 +62,10 @@ export class Panel extends LitElement {
   static properties = {
     hass: { attribute: false }, narrow: { type: Boolean }, panel: { attribute: false },
     state: { state: true }, failed: { state: true }, tab: { state: true }, reading: { state: true }, room: { state: true }, bill: { state: true },
-    dialog: { state: true }, picker: { state: true }, search: { state: true }, dialogError: { state: true }, busy: { state: true },
+    dialog: { state: true }, picker: { state: true }, search: { state: true }, typed: { state: true }, dialogError: { state: true }, busy: { state: true },
+    reset: { state: true },
   };
+  declare reset: { running: boolean; phase: string; done: number; total: number; done_at_least_once: boolean; error: string | null } | null;
   declare hass: Hass;
   declare narrow: boolean;
   declare panel: { config?: { theme?: string } } | undefined;
@@ -58,6 +79,8 @@ export class Panel extends LitElement {
   declare dialog: Dialog | null;
   declare picker: Picker | null;
   declare search: string;
+  /** What is typed into fields with suggestions, to narrow them down. */
+  declare typed: Record<string, string>;
   declare dialogError: string;
   declare busy: boolean;
 
@@ -69,15 +92,39 @@ export class Panel extends LitElement {
   constructor() {
     super();
     this.state = this.tab = this.reading = this.dialog = this.picker = null;
-    this.room = this.bill = null;
+    this.room = this.bill = this.reset = null;
     this.failed = this.dialogError = this.search = "";
+    this.typed = {};
     this.busy = false;
+  }
+
+  /** Danger zone: confirm with the tenant name, start the reset, then watch its progress. */
+  async startReset(confirm: string) {
+    await this.api.send("POST", "/danger/reset", { confirm });
+    this.reset = { running: true, phase: "Vorbereiten", done: 0, total: 0, done_at_least_once: false, error: null };
+    void this.pollReset();
+  }
+
+  private async pollReset() {
+    try {
+      this.reset = await this.api.json("GET", "/danger/progress");
+    } catch {
+      // keep the last state, try again
+    }
+    if (this.reset?.running) {
+      window.setTimeout(() => this.pollReset(), 1000);
+    } else if (this.reset?.done_at_least_once) {
+      // the old tab may need data an empty system no longer has, start over at the front
+      history.replaceState(null, "", location.pathname + location.search);
+      location.reload();
+    }
   }
 
   connectedCallback() {
     super.connectedCallback();
     this.timer = window.setInterval(() => this.refresh(), 30_000);
     document.addEventListener("visibilitychange", this.refresh);
+    window.addEventListener("popstate", this.onPop);
     if (this.hass) void this.load();
   }
 
@@ -85,6 +132,7 @@ export class Panel extends LitElement {
     super.disconnectedCallback();
     clearInterval(this.timer);
     document.removeEventListener("visibilitychange", this.refresh);
+    window.removeEventListener("popstate", this.onPop);
   }
 
   /** Home Assistant sets hass on every state change of the house, most of them do not matter here. */
@@ -145,7 +193,11 @@ export class Panel extends LitElement {
       if (request !== this.request) return;
       this.state = state;
       this.failed = "";
-      this.tab ??= tabs[state.role][0][0];
+      if (this.tab === null) {
+        // first load: take the tab from the URL so a shared link or a reload lands right
+        this.tab = this.tabFrom(location.hash, state.role);
+        this.pushView(true);
+      }
     } catch (e) {
       if (request === this.request) this.failed = (e as Error).message;
     }
@@ -178,11 +230,11 @@ export class Panel extends LitElement {
   // ---- navigation ----
 
   go(tab: Tab) {
-    const view = this.renderRoot.querySelector<ReadingView>("ub-reading");
-    if (view?.unsaved && !confirm("Das Foto ist noch nicht gespeichert. Trotzdem verlassen?")) return;
+    if (!this.leaveReading()) return;
     this.reading = null;
     this.room = this.bill = null;
     this.tab = tab;
+    this.pushView();
     window.scrollTo(0, 0);
     void this.load();
   }
@@ -191,8 +243,47 @@ export class Panel extends LitElement {
     const kind = todo(meter, this.state!.period!.open) ?? (endOf(meter) ? "end" : "start");
     this.reading = { meter: meter.id, kind };
     this.tab = "readings";
+    this.pushView();
     window.scrollTo(0, 0);
   }
+
+  // ---- url / history ----
+
+  /** The tab from a URL hash, or the role's first tab if the hash names none. */
+  private tabFrom(hash: string, role: string): Tab {
+    const id = hash.replace(/^#/, "") as Tab;
+    return tabs[role]?.some(([t]) => t === id) ? id : tabs[role][0][0];
+  }
+
+  /** Writes the current view into the URL so the browser and Android back buttons work. */
+  private pushView(replace = false) {
+    const view = { tab: this.tab, reading: this.reading };
+    const url = `#${this.tab ?? ""}`;
+    if (replace) history.replaceState(view, "", url);
+    else history.pushState(view, "", url);
+  }
+
+  /** True if it is fine to leave an open reading, after asking about an unsaved photo. */
+  private leaveReading() {
+    const view = this.renderRoot.querySelector<ReadingView>("ub-reading");
+    return !view?.unsaved || confirm("Das Foto ist noch nicht gespeichert. Trotzdem verlassen?");
+  }
+
+  private onPop = (event: PopStateEvent) => {
+    const view = event.state as { tab?: Tab; reading?: { meter: number; kind: "start" | "end" } | null } | null;
+    const staysInReading = !!view?.reading;
+    if (!staysInReading && !this.leaveReading()) {
+      // cancelled: redo the entry we just stepped away from
+      this.pushView();
+      return;
+    }
+    const role = this.state?.role ?? "landlord";
+    this.tab = view?.tab ?? this.tabFrom(location.hash, role);
+    this.reading = view?.reading ?? null;
+    this.room = this.bill = null;
+    window.scrollTo(0, 0);
+    void this.load();
+  };
 
   async editRoom(id: number) {
     this.room = id;
@@ -202,6 +293,7 @@ export class Panel extends LitElement {
 
   ask(dialog: Dialog) {
     this.dialogError = "";
+    this.typed = Object.fromEntries(dialog.fields.filter((f) => f.suggest).map((f) => [f.name, f.value ?? ""]));
     this.dialog = dialog;
   }
 
@@ -213,9 +305,10 @@ export class Panel extends LitElement {
   // ---- dialog ----
 
   private renderPicker(p: Picker) {
+    const chosen = p.chosen?.() ?? [];
     const words = this.search.toLowerCase().split(/\s+/).filter(Boolean);
     const found = Object.values(this.hass.states)
-      .filter((e) => p.accept(e) && !p.taken.includes(e.entity_id))
+      .filter((e) => p.accept(e) && !p.taken.includes(e.entity_id) && !chosen.includes(e.entity_id))
       .map((e) => ({ e, name: entityName(e, e.entity_id), first: p.first?.(e) ? 0 : 1 }))
       .filter(({ e, name }) => words.every((w) => `${name} ${e.entity_id}`.toLowerCase().includes(w)))
       .sort((a, b) => a.first - b.first || a.name.localeCompare(b.name, "de"));
@@ -226,7 +319,7 @@ export class Panel extends LitElement {
       this.dialogError = "";
       try {
         await p.submit(id);
-        this.picker = null;
+        if (!p.multiple) this.picker = null;
       } catch (e) {
         this.dialogError = (e as Error).message;
       } finally {
@@ -237,6 +330,9 @@ export class Panel extends LitElement {
       <form novalidate @submit=${(e: Event) => e.preventDefault()}>
         <h2 id="title" style="font-size:20px">${p.title}</h2>
         <p class="muted small">${p.hint}</p>
+        ${chosen.length ? html`<div class="list">${chosen.map((id) => html`<div class="row"><div class="grow">${entityName(this.hass.states[id], id)}<div class="small muted">${id}</div></div>
+          <span class="num">${entityValue(this.hass.states[id])}</span>
+          ${p.remove ? html`<button type="button" class="btn quiet sm" ?disabled=${this.busy} @click=${() => this.run(() => p.remove!(id))}>Entfernen</button>` : nothing}</div>`)}</div>` : nothing}
         <label class="field">Suchen<input type="search" autocomplete="off" autofocus .value=${this.search} @input=${(e: Event) => (this.search = (e.target as HTMLInputElement).value)}></label>
         ${this.dialogError ? html`<p class="bad" role="alert">${this.dialogError}</p>` : nothing}
         <div class="list" style="max-height:45vh;overflow-y:auto">
@@ -245,7 +341,7 @@ export class Panel extends LitElement {
           ${found.length ? nothing : html`<p class="muted">Nichts Passendes gefunden.</p>`}
           ${found.length > 100 ? html`<p class="small muted">Es gibt noch mehr, bitte genauer suchen.</p>` : nothing}
         </div>
-        <div class="row end"><button type="button" class="btn quiet" @click=${close}>Abbrechen</button></div>
+        <div class="row end"><button type="button" class="btn ${p.multiple ? "" : "quiet"}" @click=${close}>${p.multiple ? "Fertig" : "Abbrechen"}</button></div>
       </form></dialog>`;
   }
 
@@ -287,18 +383,45 @@ export class Panel extends LitElement {
     }
   }
 
+  /** A select changed: rebuild the dialog's fields from the current input values. */
+  private rebuildDialog = () => {
+    const d = this.dialog;
+    if (!d?.rebuild) return;
+    const form = this.renderRoot.querySelector<HTMLFormElement>("dialog form");
+    const values: Record<string, string> = {};
+    if (form) for (const [k, v] of new FormData(form)) values[k] = String(v);
+    this.dialog = { ...d, fields: d.rebuild(values) };
+  };
+
+  /** Suggestions under a free text field: narrowed down while typing, a tap fills the field. */
+  private chips(f: Field) {
+    const typed = (this.typed[f.name] ?? "").trim().toLowerCase();
+    const exact = f.suggest!.some((x) => x.toLowerCase() === typed);
+    // after picking one, show all again so changing the mind is one tap
+    const shown = f.suggest!.filter((x) => exact || !typed || x.toLowerCase().includes(typed)).slice(0, 8);
+    const fill = (value: string) => {
+      const input = this.renderRoot.querySelector<HTMLInputElement>(`dialog [name="${f.name}"]`);
+      if (input) input.value = value;
+      this.typed = { ...this.typed, [f.name]: value };
+    };
+    if (!shown.length) return nothing;
+    return html`<div class="chips">${shown.map((x) => html`<button type="button" class="chip" aria-pressed=${x.toLowerCase() === typed} @click=${() => fill(x)}>${x}</button>`)}</div>`;
+  }
+
   private renderDialog(d: Dialog) {
     const control = (f: Field) => {
       if (f.type === "lines") return html`<textarea name=${f.name} rows="3" .value=${f.value ?? ""}></textarea>`;
-      if (f.type === "select") return html`<select name=${f.name}>${f.options!.map(([v, l]) => html`<option value=${v} ?selected=${v === f.value}>${l}</option>`)}</select>`;
+      if (f.type === "select") return html`<select name=${f.name} @change=${this.rebuildDialog}>${f.options!.map(([v, l]) => html`<option value=${v} ?selected=${v === f.value}>${l}</option>`)}</select>`;
       const numeric = f.type === "money" || f.type === "number" || f.type === "meter";
+      if (f.suggest) return html`<input name=${f.name} autocomplete="off" .value=${f.value ?? ""}
+        @input=${(e: Event) => (this.typed = { ...this.typed, [f.name]: (e.target as HTMLInputElement).value })}>`;
       return html`<input name=${f.name} type=${f.type === "date" ? "date" : "text"} inputmode=${numeric ? "decimal" : "text"} autocomplete="off" .value=${f.value ?? ""}>`;
     };
     return html`<dialog aria-labelledby="title" @cancel=${(e: Event) => { e.preventDefault(); if (!this.busy) this.dialog = null; }}>
       <form novalidate @submit=${this.submit}>
         <h2 id="title" style="font-size:20px">${d.title}</h2>
         ${d.text ? html`<p class="muted">${d.text}</p>` : nothing}
-        ${d.fields.map((f) => html`<label class="field">${f.label}${control(f)}</label>`)}
+        ${d.fields.map((f) => html`<div class="stack" style="gap:0"><label class="field">${f.label}${control(f)}</label>${f.suggest ? this.chips(f) : nothing}</div>`)}
         ${this.dialogError ? html`<p class="bad" role="alert">${this.dialogError}</p>` : nothing}
         <div class="row end">
           ${d.remove ? html`<button type="button" class="btn quiet" ?disabled=${this.busy} @click=${() => this.finish(d, d.remove!)}>Entfernen</button><span class="grow"></span>` : nothing}
@@ -321,7 +444,7 @@ export class Panel extends LitElement {
       if (meter) {
         return html`${[html`<ub-reading .meter=${meter} .kind=${kind} .api=${this.api}
           .open=${kind === "start" ? true : period.open} .progress=${need.length ? `noch ${need.length}` : ""}
-          @back=${() => this.go("readings")} @saved=${() => this.saved(meter)}></ub-reading>`]}`;
+          @back=${() => history.back()} @saved=${() => this.saved(meter)}></ub-reading>`]}`;
       }
     }
     const done = own.length - need.length;
@@ -336,21 +459,28 @@ export class Panel extends LitElement {
       : period.open
       ? html`<section class="card center"><span class="check">${icon("check")}</span><h2 style="font-size:20px">Alles abgelesen</h2><p class="muted">${s.role === "tenant" ? "Vielen Dank! Bis zur Abrechnung können Sie Werte noch ändern." : "Bis zur Abrechnung lassen sich Werte noch ändern."}</p></section>`
       : html`<section class="card center"><h2 style="font-size:20px">Gerade nichts zu tun</h2><p class="muted">Die nächste Ablesung beginnt am ${date(period.opens_on)}.</p></section>`;
-    const other = s.meters.filter((m) => m.party !== s.role);
-    return html`${header}${this.renderRooms(own)}
-      ${other.length ? html`<h1 style="font-size:20px">Zähler der Mieter</h1>${this.renderRooms(other)}` : nothing}`;
+    if (s.role !== "landlord") return html`${header}${this.renderRooms(own)}`;
+    // landlord order: remaining, tenant meters, own meters, electricity
+    const tenant = s.meters.filter((m) => m.party === "tenant");
+    const mine = s.meters.filter((m) => m.party === "landlord");
+    const group = (title: string, list: Meter[]) => (list.length ? html`<h1 style="font-size:20px">${title}</h1>${this.renderRooms(list)}` : nothing);
+    return html`${header}
+      ${group("Zähler der Mieter", tenant)}
+      ${group("Eigene Zähler", mine)}
+      ${landlord.energyReadings(this)}`;
   }
 
   private renderRooms(meters: Meter[]) {
     const open = this.state!.period!.open;
-    const groups = Map.groupBy(meters, (m) => m.room_id);
-    return html`<div class="grid2">${[...groups.values()].map((list) => html`<section class="card"><h2>${list[0].room}</h2><div class="list">
+    const groups = Map.groupBy(meters, (m) => m.room_id ?? 0);
+    return html`<div class="grid2">${[...groups.values()].map((list) => html`<section class="card"><h2>${list[0].room || "Hauptwasserzähler"}</h2><div class="list">
       ${list.map((m) => {
         const need = todo(m, open);
         const end = endOf(m);
         const start = startOf(m);
+        const label = m.main ? (m.name || "Hauptwasserzähler") : m.label;
         const hint = end ? `${number(usage(m, Number(end.value)), m.decimals)} m³ verbraucht` : start ? `Anfang ${number(start.value, m.decimals)}` : "Anfangsstand fehlt";
-        const text = html`<span class="dot ${m.water}"></span><div class="grow">${m.label}<div class="small muted">${hint}</div></div>`;
+        const text = html`<span class="dot ${m.water}"></span><div class="grow">${label}<div class="small muted">${hint}</div></div>`;
         return need
           ? html`<div class="row">${text}<button class="btn sm" aria-label="Foto: ${m.room}, ${m.label}" @click=${() => this.read(m)}>${icon("camera")}Foto</button></div>`
           : html`<button class="plain row" @click=${() => this.read(m)}>${text}<span class="num">${end ? number(end.value, m.decimals) : ""}</span>${end ? html`<span class="tag ok">Fertig</span>` : nothing}</button>`;
@@ -367,7 +497,11 @@ export class Panel extends LitElement {
     const next = need.find((m) => !startOf(m)) ?? need[0];
     await this.updateComplete;
     if (next && meter.party === s.role) this.read(next);
-    else window.scrollTo(0, 0);
+    else {
+      // the reading is closed now, drop it from the current history entry
+      this.pushView(true);
+      window.scrollTo(0, 0);
+    }
   }
 
   // ---- tenant ----
@@ -392,7 +526,7 @@ export class Panel extends LitElement {
         <h2>Dieser Zeitraum</h2>
         <p class="small muted">${date(s.period!.start_on)} bis ${date(s.period!.end_on)}</p>
         <div class="list">${row("Stromkosten bisher", euro(e.cost_so_far))}${row("Vorauszahlungen bisher", euro(e.paid_so_far))}</div>
-        <p class="small muted">${share === null ? "Warmwasser, Wasser" : "Wasser"} und feste Kosten kommen mit der Abrechnung dazu.</p>
+        <p class="small muted">${share === null ? "Warmwasser, " : ""}Wasser und feste Kosten sehen Sie unten als Vorschau; genau abgerechnet wird mit der Abrechnung.</p>
       </section>
       <section class="card">
         <h2>Strom</h2>
@@ -402,23 +536,42 @@ export class Panel extends LitElement {
             ? row("Warmwasser", "", `${kwh(e.hot_water.kwh)} im ganzen Haus, Ihr Anteil steht nach der Ablesung fest`)
             : row("Warmwasser", euro(Number(e.hot_water.cost) * Number(share)), `${kwh(e.hot_water.kwh)} im ganzen Haus, Anteil geschätzt`)}
           ${e.household ? row("Haushaltsstrom", euro(e.household.cost), kwh(e.household.kwh)) : nothing}
+          ${e.heating_pump ? row("Umwälzpumpe", euro(e.heating_pump.cost), `${kwh(e.heating_pump.kwh)}, zählt zur Heizung`) : nothing}
+          ${e.circulation_pump ? row("Zirkulationspumpe", "", `${kwh(e.circulation_pump.kwh)}, zählt zum Warmwasser`) : nothing}
         </div>
       </section>
-      ${heatingChart(e.monthly)}</div>`;
+      ${heatingChart(e.monthly)}${this.renderFixed()}</div>`;
+  }
+
+  /** Fixed costs as they are now, each with its part of all of them. */
+  private renderFixed() {
+    const fixed = [...this.state!.fixed].sort((a, b) => Number(b.monthly) - Number(a.monthly));
+    if (!fixed.length) return nothing;
+    const total = fixed.reduce((sum, f) => sum + Number(f.monthly), 0);
+    const part = (f: Fixed) => (total ? (Number(f.monthly) / total) * 100 : 0);
+    return html`<section class="card">
+      <div class="row"><h2 class="grow">Feste Kosten</h2><span class="num">${euro(total)} im Monat</span></div>
+      <div class="list capped">${fixed.map((f) => html`<div class="stack" style="gap:6px">
+        <div class="row"><span class="grow">${f.name}</span><span class="num">${euro(f.monthly)}</span></div>
+        <div class="bar" role="img" aria-label="${Math.round(part(f))} Prozent der festen Kosten"><span style="width:${Math.max(2, part(f))}%"></span></div>
+        <div class="small muted">${f.water ? waterNote(f) : html`${Math.round(part(f))} % · Haus ${euro(f.rate.amount)} ${interval(f.rate.every)}, Ihr Anteil ${plain(f.tenant_units)} von ${plain(f.total_units)} ${f.key}`}</div>
+      </div>`)}</div>
+      <p class="small muted">Ihr Anteil in einem durchschnittlichen Monat, nach den aktuellen Beträgen.</p>
+    </section>`;
   }
 
   // ---- page ----
 
   private renderTab() {
     const s = this.state!;
-    if (this.tab === "archive") return bills(s.bills, s.role === "tenant", this.bill, (id) => (this.bill = id), (b) => this.run(() => this.api.open(`/bills/${b.id}/pdf`)));
-    if (this.tab === "settings") return landlord.settings(this);
+    if (this.tab === "archive") return bills(s.bills, s.role === "tenant", this.bill, (id) => (this.bill = id), (b) => this.run(() => this.api.open(`/bills/${b.id}/pdf`)), (b) => this.run(() => this.api.open(`/bills/${b.id}/landlord`)));
     if (!s.period) return s.role === "landlord" ? landlord.setup(this) : html`<section class="card center"><h2>Bald geht es los</h2><p class="muted">Ihr Vermieter richtet die Nebenkosten gerade ein.</p></section>`;
     switch (this.tab) {
       case "readings": return this.renderReadings();
       case "now": return this.renderNow();
       case "rooms": return landlord.rooms(this);
       case "costs": return landlord.costs(this);
+      case "settings": return landlord.settings(this);
       case "bill": return landlord.bill(this);
       default: return landlord.overview(this);
     }
@@ -435,7 +588,20 @@ export class Panel extends LitElement {
       ${shown ? html`<div class="tabs" role="tablist">${tabs[s.role].map(([id, name]) => html`<button role="tab" aria-selected=${this.tab === id} @click=${() => this.go(id)}>${name}</button>`)}</div>` : nothing}
       ${s ? this.renderTab() : this.failed ? nothing : html`<section class="card center"><p class="muted">Wird geladen …</p></section>`}
     </div>
-    ${this.dialog ? this.renderDialog(this.dialog) : this.picker ? this.renderPicker(this.picker) : nothing}`;
+    ${this.dialog ? this.renderDialog(this.dialog) : this.picker ? this.renderPicker(this.picker) : nothing}
+    ${this.reset ? this.renderReset(this.reset) : nothing}`;
+  }
+
+  private renderReset(r: NonNullable<Panel["reset"]>) {
+    const pct = r.total ? Math.round((r.done / r.total) * 100) : 0;
+    return html`<dialog open style="max-width:420px"><div class="stack" style="gap:12px;padding:4px">
+      <h2 style="font-size:20px">${r.error ? "Fehler" : r.running ? "System wird zurückgesetzt" : "Fertig"}</h2>
+      ${r.error
+        ? html`<p class="bad">${r.error}</p><button class="btn" @click=${() => (this.reset = null)}>Schließen</button>`
+        : html`<p class="muted">${r.phase} ${r.total ? `(${r.done}/${r.total})` : ""}</p>
+          <div class="bar"><span style="width:${Math.max(3, pct)}%"></span></div>
+          <p class="small muted">Bitte nicht schließen. Die Seite lädt neu, sobald alles leer ist.</p>`}
+    </div></dialog>`;
   }
 
   static styles = [style, css`.probe { color: var(--accent); }`];

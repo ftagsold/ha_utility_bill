@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let ocr = Ocr::load(Path::new(&model))
         .inspect_err(|e| tracing::warn!("no ocr, readings must be typed: {e}"))
         .ok();
-    let app = App { pool, storage, ocr, ocr_turn: Arc::new(Semaphore::new(1)), now: Arc::new(chrono::Utc::now) };
+    let app = App { pool, storage, ocr, ocr_turn: Arc::new(Semaphore::new(1)), reset: Arc::new(tokio::sync::Mutex::new(Default::default())), now: Arc::new(chrono::Utc::now) };
 
     let (stop, stopped) = watch::channel(());
     let mut servers = tokio::task::JoinSet::new();

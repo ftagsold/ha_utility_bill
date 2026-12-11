@@ -1,7 +1,7 @@
 // Building blocks shared by both panels.
 
 import { html, nothing, svg, type TemplateResult } from "lit";
-import { euro, number, monthLetter, month, type Bill, type Change, type State } from "./lib";
+import { euro, number, monthLetter, month, type Bill, type Change, type Difference, type Figures, type State } from "./lib";
 
 const paths = {
   camera: svg`<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>`,
@@ -92,7 +92,7 @@ export function heatingChart(monthly: Record<string, string>): TemplateResult | 
 /** More years than this go into a list instead of tabs. */
 const MANY = 5;
 
-export function bills(list: Bill[], own: boolean, selected: number | null, select: (id: number) => void, open: (bill: Bill) => void): TemplateResult {
+export function bills(list: Bill[], own: boolean, selected: number | null, select: (id: number) => void, open: (bill: Bill) => void, openLandlord?: (bill: Bill) => void): TemplateResult {
   if (!list.length) {
     return html`<section class="card center"><h2>Noch keine Abrechnung</h2><p class="muted">Hier erscheinen alle Abrechnungen, sobald die erste fertig ist.</p></section>`;
   }
@@ -114,9 +114,24 @@ export function bills(list: Bill[], own: boolean, selected: number | null, selec
           ${row(html`<span class="muted">Vorauszahlungen</span>`, euro(bill.figures.paid))}
         </div>
       </div>
-      <button class="btn" @click=${() => open(bill)}>${icon("download")}PDF öffnen</button>
+      <div class="row" style="flex-wrap:wrap"><button class="btn" @click=${() => open(bill)}>${icon("download")}PDF öffnen</button>
+        ${!own && openLandlord ? html`<button class="btn quiet" @click=${() => openLandlord(bill)}>${icon("download")}Eigene Übersicht</button>` : nothing}</div>
     </section>
     ${bill.comparison
       ? comparison(bill, list[index + 1].label)
-      : html`<section class="card"><h2>Kosten</h2><div class="list">${bill.figures.lines.map((l) => row(l.name, euro(l.share)))}</div></section>`}`;
+      : html`<section class="card"><h2>Kosten</h2><div class="list">${bill.figures.lines.map((l) => row(l.name, euro(l.share)))}</div></section>`}
+    ${differences(bill.figures, own, true)}`;
+}
+
+/** Total meters that counted more than their sub-meters, as far as the tenants carry it. The bill shows the same. */
+export function differences(f: Figures, own = false, card = false) {
+  const shown = (f.differences ?? []).filter((d) => Number(d.tenant) > 0 || d.scaled);
+  if (!shown.length) return nothing;
+  const amount = (d: Difference, v: string) => `${number(v, d.unit === "m³" ? 3 : 0)} ${d.unit}`;
+  const who = own ? "Sie tragen" : "Mieter tragen";
+  const list = html`<div class="list small">${shown.map((d) => row(d.name, euro(d.tenant_cost),
+    d.scaled ? "Einzelzähler auf den Gesamtzähler gekürzt" : `${amount(d, d.difference)} mehr als die Einzelzähler, ${who} ${amount(d, d.tenant)}`))}</div>`;
+  return card
+    ? html`<section class="card"><h2>Differenzen zwischen Gesamt- und Einzelzählern</h2>${list}</section>`
+    : html`<h3 style="margin-top:8px">Davon aus Differenzen</h3>${list}`;
 }

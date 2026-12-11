@@ -1,6 +1,6 @@
 //! Electricity meters, pushed by Home Assistant every minute.
 
-use crate::{App, db::{self, Entities}, error::{Result, invalid, not_found}};
+use crate::{App, calc, db::{self, Entities}, error::{Result, invalid, not_found}};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use sqlx::{PgConnection, types::Json};
@@ -46,11 +46,20 @@ fn price_per_kwh(price: Decimal, unit: &str) -> Option<Decimal> {
 
 /// Saves which entities to use. Meters that are no longer used are forgotten, so that choosing them again
 /// later starts fresh instead of billing everything in between.
-pub async fn configure(app: &App, entities: Entities) -> Result<()> {
+pub async fn configure(app: &App, mut entities: Entities) -> Result<()> {
+    // an entity always wins over "no price"
+    entities.price_off &= entities.price.is_empty();
     let mut all: Vec<&String> = entities.meters().map(|m| m.1).collect();
     let valid = |e: &str| e.len() <= 255 && e.split_once('.').is_some_and(|(d, n)| !d.is_empty() && !n.is_empty());
     if !all.iter().all(|e| valid(e)) || !(entities.price.is_empty() || valid(&entities.price)) {
         return Err(invalid("Ungültige Entität."));
+    }
+    let known = ["heating", "hot_water", "household", "landlord", "pump", "heating_pump", "circulation_pump"];
+    if !entities.manual.iter().all(|s| known.contains(&s.as_str())) {
+        return Err(invalid("Unbekannter Stromzähler."));
+    }
+    if entities.meters().any(|(source, _)| entities.is_manual(source)) {
+        return Err(invalid("Ein Stromzähler kommt entweder aus Home Assistant oder wird von Hand abgelesen, nicht beides."));
     }
     let count = all.len();
     all.sort();
@@ -130,8 +139,28 @@ pub async fn push(app: &App, push: Push) -> Result<()> {
         // also without consumption, so that summer months show up as zero
         add(&mut tx, &s.source, app.today(), delta, price).await?;
     }
+    // one electricity price for everything: keep its history from the entity
+    if entities.auto_price()
+        && let Some(period) = db::period(&mut tx).await?
+    {
+        let prices = db::prices(&mut tx).await?;
+        if let Some(from) = price_change(&prices, app.today(), period.start_on, price) {
+            sqlx::query("insert into energy_price values ($1, $2) on conflict (from_on) do update set price = excluded.price")
+                .bind(from).bind(price)
+                .execute(&mut *tx).await?;
+        }
+    }
     tx.commit().await?;
     Ok(())
+}
+
+/// When a pushed price belongs in the history, and from which day: the first one ever from the
+/// period start so the whole period is covered, a later change from today, nothing if it already holds.
+fn price_change(prices: &[calc::Price], today: chrono::NaiveDate, start: chrono::NaiveDate, price: Decimal) -> Option<chrono::NaiveDate> {
+    if calc::price_at(prices, today) == Some(price) {
+        return None;
+    }
+    Some(if prices.is_empty() { start } else { today.max(start) })
 }
 
 /// The landlord says how much was really used, the meter continues from its held value.
@@ -173,5 +202,19 @@ mod tests {
         }
         assert_eq!(per_unit("Wh").map(|f| f * dec!(1500)), Some(dec!(1.5)));
         assert_eq!(per_unit("GJ"), None);
+    }
+
+    #[test]
+    fn price_history_from_the_entity() {
+        let day = |m, d| chrono::NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        let start = day(1, 1);
+        let today = day(6, 15);
+        // nothing yet: the first price covers the period from its start
+        assert_eq!(price_change(&[], today, start, dec!(0.33)), Some(start));
+        let have = [calc::Price { from: start, price: dec!(0.33) }];
+        // unchanged: no new entry
+        assert_eq!(price_change(&have, today, start, dec!(0.33)), None);
+        // changed: a new entry from today
+        assert_eq!(price_change(&have, today, start, dec!(0.44)), Some(today));
     }
 }

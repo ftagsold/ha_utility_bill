@@ -2,6 +2,7 @@ pub mod api;
 pub mod billing;
 pub mod calc;
 pub mod compare;
+pub mod danger;
 pub mod db;
 pub mod energy;
 pub mod error;
@@ -20,8 +21,21 @@ pub struct App {
     pub ocr: Option<ocr::Ocr>,
     /// One photo at a time, keeps the load of the server low.
     pub ocr_turn: Arc<tokio::sync::Semaphore>,
+    /// Progress of a running system reset, polled by the panel.
+    pub reset: Arc<tokio::sync::Mutex<Progress>>,
     /// Replaced in tests.
     pub now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+}
+
+/// State of the system-reset worker.
+#[derive(Clone, Default, serde::Serialize)]
+pub struct Progress {
+    pub running: bool,
+    pub phase: String,
+    pub done: u32,
+    pub total: u32,
+    pub done_at_least_once: bool,
+    pub error: Option<String>,
 }
 
 impl App {

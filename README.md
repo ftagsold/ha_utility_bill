@@ -106,6 +106,8 @@ flowchart LR
 
 - **Rooms and meters:** any number of cold and warm meters per room, replaced meters included.
 - **Entities:** pick price, heating and hot water meters in the panel. Wh, kWh, MWh, €/kWh and ct/kWh just work.
+- **No sensor? Read by hand:** any electricity meter can be read by hand instead, with start, end and optional readings in between, and your own price per kWh from any date.
+- **Invoices as they come:** monthly, quarterly or yearly, amounts may change. Each counts by its days in the period, and missing months are listed.
 - **Safety net:** meters that jump, fall or go silent are reported instead of billed.
 - **Tenant change:** new tenants never see bills or photos of the old ones.
 

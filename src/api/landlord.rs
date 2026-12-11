@@ -1,6 +1,6 @@
 use super::{Context, User, download, readings::fits};
 use crate::{
-    billing, db::{self, Entities},
+    billing, calc, db::{self, Entities},
     energy,
     pdf::Landlord,
     error::{Result, conflict, invalid, not_found},
@@ -28,6 +28,9 @@ pub fn router() -> Router<Context> {
     Router::new()
         .route("/setup", post(setup))
         .route("/settings", put(settings))
+        .route("/splits", put(set_splits))
+        .route("/danger/reset", post(danger_reset))
+        .route("/danger/progress", get(danger_progress))
         .route("/tenancy", put(edit_tenancy).post(new_tenancy))
         .route("/period", put(edit_period))
         .route("/rooms", post(add_room))
@@ -36,8 +39,16 @@ pub fn router() -> Router<Context> {
         .route("/rooms/{id}/meters", post(add_meter))
         .route("/meters/{id}", put(edit_meter).delete(delete_meter))
         .route("/meters/{id}/swap", post(swap_meter))
+        .route("/main-meters", post(add_main_meter))
+        .route("/main-meters/{id}", put(edit_main_meter).delete(delete_main_meter))
         .route("/costs", post(add_cost))
         .route("/costs/{id}", put(edit_cost).delete(delete_cost))
+        .route("/rates", post(set_rate))
+        .route("/rates/{id}", delete(delete_rate))
+        .route("/energy-readings", post(add_energy_reading))
+        .route("/energy-readings/{id}", delete(delete_energy_reading))
+        .route("/prices", put(set_price))
+        .route("/prices/{from}", delete(delete_price))
         .route("/corrections", post(add_correction))
         .route("/corrections/{id}", delete(delete_correction))
         .route("/down-payments", put(set_down_payment))
@@ -151,7 +162,6 @@ async fn new_tenancy(State(c): State<Context>, Json(form): Json<NewTenancy>) -> 
 #[derive(Deserialize)]
 struct PeriodForm {
     end_on: NaiveDate,
-    water_invoice: Option<Decimal>,
     paid_override: Option<Decimal>,
 }
 
@@ -159,8 +169,8 @@ async fn edit_period(State(c): State<Context>, Json(form): Json<PeriodForm>) -> 
     let mut tx = c.app.pool.begin().await?;
     let period = db::lock_period(&mut tx).await?;
     billing::check_period(period.start_on, form.end_on)?;
-    sqlx::query("update period set end_on = $2, water_invoice = $3, paid_override = $4 where id = $1")
-        .bind(period.id).bind(form.end_on).bind(form.water_invoice).bind(form.paid_override)
+    sqlx::query("update period set end_on = $2, paid_override = $3 where id = $1")
+        .bind(period.id).bind(form.end_on).bind(form.paid_override)
         .execute(&mut *tx).await?;
     tx.commit().await?;
     done()
@@ -169,7 +179,6 @@ async fn edit_period(State(c): State<Context>, Json(form): Json<PeriodForm>) -> 
 #[derive(Deserialize)]
 struct CostForm {
     name: String,
-    amount: Option<Decimal>,
     key: String,
     tenant_units: Decimal,
     total_units: Decimal,
@@ -178,21 +187,73 @@ struct CostForm {
 async fn add_cost(State(c): State<Context>, Json(f): Json<CostForm>) -> Done {
     let mut tx = c.app.pool.begin().await?;
     let period = db::lock_period(&mut tx).await?;
-    sqlx::query("insert into cost_item (uid, period_id, name, amount, key, tenant_units, total_units) values ($1, $2, $3, $4, $5, $6, $7)")
-        .bind(Uuid::new_v4()).bind(period.id).bind(text(&f.name, "die Kostenart")?).bind(f.amount)
+    let id: i32 = sqlx::query_scalar("insert into cost_item (uid, period_id, name, key, tenant_units, total_units) values ($1, $2, $3, $4, $5, $6) returning id")
+        .bind(Uuid::new_v4()).bind(period.id).bind(text(&f.name, "die Kostenart")?)
         .bind(text(&f.key, "den Verteilerschlüssel")?).bind(f.tenant_units).bind(f.total_units)
-        .execute(&mut *tx).await?;
+        .fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    done()
+    Ok(Json(json!({ "id": id })))
 }
 
 async fn edit_cost(State(c): State<Context>, Path(id): Path<i32>, Json(f): Json<CostForm>) -> Done {
     let mut tx = c.app.pool.begin().await?;
     let period = db::lock_period(&mut tx).await?;
-    let result = sqlx::query("update cost_item set name = $3, amount = $4, key = $5, tenant_units = $6, total_units = $7 where id = $1 and period_id = $2")
-        .bind(id).bind(period.id).bind(text(&f.name, "die Kostenart")?).bind(f.amount)
+    let result = sqlx::query("update cost_item set name = $3, key = $4, tenant_units = $5, total_units = $6 where id = $1 and period_id = $2")
+        .bind(id).bind(period.id).bind(text(&f.name, "die Kostenart")?)
         .bind(text(&f.key, "den Verteilerschlüssel")?).bind(f.tenant_units).bind(f.total_units)
         .execute(&mut *tx).await?;
+    tx.commit().await?;
+    changed(result)
+}
+
+#[derive(Deserialize)]
+struct MainMeterForm {
+    #[serde(default)]
+    name: String,
+    party: String,
+    #[serde(default)]
+    entity: Option<String>,
+    split: calc::Split,
+    digits: i32,
+    decimals: i32,
+}
+
+async fn add_main_meter(State(c): State<Context>, Json(f): Json<MainMeterForm>) -> Done {
+    valid_split(&f.split)?;
+    if f.party != "tenant" && f.party != "landlord" {
+        return Err(invalid("Bitte Mieter oder Vermieter wählen."));
+    }
+    let entity = f.entity.filter(|e| !e.is_empty());
+    let mut tx = c.app.pool.begin().await?;
+    let id: i32 = sqlx::query_scalar(
+        "insert into meter (room_id, water, digits, decimals, name, main, party, entity, main_split)
+         values (null, 'cold', $1, $2, $3, true, $4, $5, $6) returning id",
+    ).bind(f.digits).bind(f.decimals).bind(short(&f.name)?).bind(&f.party).bind(entity).bind(Sql(f.split))
+        .fetch_one(&mut *tx).await?;
+    // the only main meter: every room meter belongs to it, nothing to choose
+    sqlx::query(
+        "update meter set main_id = $1 where not main and main_id is null and not hidden
+           and (select count(*) from meter where main and not hidden) = 1",
+    ).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn edit_main_meter(State(c): State<Context>, Path(id): Path<i32>, Json(f): Json<MainMeterForm>) -> Done {
+    valid_split(&f.split)?;
+    if f.party != "tenant" && f.party != "landlord" {
+        return Err(invalid("Bitte Mieter oder Vermieter wählen."));
+    }
+    let entity = f.entity.filter(|e| !e.is_empty());
+    changed(sqlx::query("update meter set name = $2, party = $3, entity = $4, main_split = $5, digits = $6, decimals = $7 where id = $1 and main")
+        .bind(id).bind(short(&f.name)?).bind(&f.party).bind(entity).bind(Sql(f.split)).bind(f.digits).bind(f.decimals)
+        .execute(&c.app.pool).await?)
+}
+
+async fn delete_main_meter(State(c): State<Context>, Path(id): Path<i32>) -> Done {
+    let mut tx = c.app.pool.begin().await?;
+    sqlx::query("update meter set main_id = null where main_id = $1").bind(id).execute(&mut *tx).await?;
+    let result = sqlx::query("delete from meter where id = $1 and main").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
     changed(result)
 }
@@ -200,14 +261,180 @@ async fn edit_cost(State(c): State<Context>, Path(id): Path<i32>, Json(f): Json<
 async fn delete_cost(State(c): State<Context>, Path(id): Path<i32>) -> Done {
     let mut tx = c.app.pool.begin().await?;
     let period = db::lock_period(&mut tx).await?;
+    let uid: Option<uuid::Uuid> = sqlx::query_scalar("select uid from cost_item where id = $1 and period_id = $2")
+        .bind(id).bind(period.id).fetch_optional(&mut *tx).await?;
+    let uid = uid.ok_or_else(not_found)?;
+    // a cost that was billed or already carries a correction must stay for the record
+    let target = format!("fixed:{uid}");
+    let used: bool = sqlx::query_scalar(
+        "select exists(select 1 from correction where period_id = $1 and target = $2)
+             or exists(select 1 from bill where figures -> 'lines' @> jsonb_build_array(jsonb_build_object('id', $2::text)))",
+    ).bind(period.id).bind(&target).fetch_one(&mut *tx).await?;
+    if used {
+        return Err(conflict("Zu dieser Kostenart gibt es schon eine Korrektur oder Abrechnung. Sie lässt sich nicht mehr löschen."));
+    }
     let result = sqlx::query("delete from cost_item where id = $1 and period_id = $2").bind(id).bind(period.id).execute(&mut *tx).await?;
     tx.commit().await?;
     changed(result)
 }
 
 #[derive(Deserialize)]
-struct CorrectionForm {
+struct RateForm {
+    /// A cost of the open period, None for water and sewage.
+    cost_id: Option<i32>,
+    from_on: NaiveDate,
+    /// Months one amount covers.
+    every: i32,
+    amount: Decimal,
+}
+
+/// A new amount, valid until the next one. The same day again replaces it. Billed periods keep theirs, only the
+/// very first amount of a cost may start earlier.
+async fn set_rate(State(c): State<Context>, Json(f): Json<RateForm>) -> Done {
+    if f.amount < Decimal::ZERO || f.amount.normalize().scale() > 2 {
+        return Err(invalid("Bitte einen gültigen Betrag eintragen."));
+    }
+    if ![1, 3, 12].contains(&f.every) {
+        return Err(invalid("Bitte monatlich, vierteljährlich oder jährlich wählen."));
+    }
+    let mut tx = c.app.pool.begin().await?;
+    let period = db::lock_period(&mut tx).await?;
+    let uid: Option<Uuid> = match f.cost_id {
+        Some(id) => Some(
+            sqlx::query_scalar("select uid from cost_item where id = $1 and period_id = $2")
+                .bind(id).bind(period.id).fetch_optional(&mut *tx).await?.ok_or_else(not_found)?,
+        ),
+        None => None,
+    };
+    let own = db::rates_of(&db::rates(&mut tx).await?, uid);
+    if f.from_on < period.start_on && !own.is_empty() {
+        return Err(invalid(format!("Ein neuer Betrag kann frühestens ab {} gelten.", period.start_on.format("%d.%m.%Y"))));
+    }
+    sqlx::query("delete from rate where cost_uid is not distinct from $1 and from_on = $2").bind(uid).bind(f.from_on).execute(&mut *tx).await?;
+    sqlx::query("insert into rate (cost_uid, from_on, every, amount) values ($1, $2, $3, $4)")
+        .bind(uid).bind(f.from_on).bind(f.every).bind(f.amount)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    done()
+}
+
+/// Only amounts of the open period, or the only one there is.
+async fn delete_rate(State(c): State<Context>, Path(id): Path<i32>) -> Done {
+    let mut tx = c.app.pool.begin().await?;
+    let period = db::lock_period(&mut tx).await?;
+    let result = sqlx::query(
+        "delete from rate r where id = $1 and (from_on >= $2
+           or not exists(select 1 from rate o where o.cost_uid is not distinct from r.cost_uid and o.id <> r.id))",
+    ).bind(id).bind(period.start_on).execute(&mut *tx).await?;
+    tx.commit().await?;
+    if result.rows_affected() == 0 {
+        return Err(conflict("Dieser Betrag gehört zu einer erstellten Abrechnung. Bitte stattdessen einen neuen Betrag eintragen."));
+    }
+    done()
+}
+
+#[derive(Deserialize)]
+struct EnergyReadingForm {
     source: String,
+    kind: String,
+    /// Only for readings in between.
+    day: Option<NaiveDate>,
+    value: Decimal,
+}
+
+/// A meter read by hand. A second reading of the same kind and day replaces the first.
+async fn add_energy_reading(State(c): State<Context>, User(user): User, Json(f): Json<EnergyReadingForm>) -> Done {
+    let mut tx = c.app.pool.begin().await?;
+    let period = db::lock_period(&mut tx).await?;
+    if !db::settings(&mut tx).await?.entities.is_manual(&f.source) {
+        return Err(invalid("Dieser Stromzähler wird nicht von Hand abgelesen."));
+    }
+    if f.value < Decimal::ZERO || f.value.normalize().scale() > 3 {
+        return Err(invalid("Bitte einen gültigen Zählerstand eintragen."));
+    }
+    let day = match (f.kind.as_str(), f.day) {
+        ("start", _) => period.start_on,
+        ("end", _) => period.end_on + chrono::Days::new(1),
+        ("interim", Some(day)) if day > period.start_on && day <= period.end_on => day,
+        ("interim", _) => return Err(invalid("Ein Zwischenstand muss innerhalb des Zeitraums liegen.")),
+        _ => return Err(invalid("Unbekannte Ablesung.")),
+    };
+    let readings: Vec<_> = db::energy_readings(&mut tx, period.id).await?.into_iter().filter(|r| r.source == f.source).collect();
+    if readings.iter().any(|r| r.kind == f.kind && r.day == f.day.filter(|_| f.kind == "interim") && r.carried) {
+        return Err(conflict("Der Anfangsstand kommt aus der letzten Abrechnung und bleibt so."));
+    }
+    // the meter only counts up
+    let points = billing::points(&mut tx, &period, &f.source).await?;
+    let others = points.iter().filter(|p| p.day != day);
+    if others.clone().any(|p| (p.day < day && p.value > f.value) || (p.day > day && p.value < f.value)) {
+        return Err(invalid("Der Zählerstand passt nicht zu den anderen Ablesungen, ein Stromzähler zählt nur vorwärts."));
+    }
+    sqlx::query("delete from energy_reading where period_id = $1 and source = $2 and kind = $3 and day is not distinct from $4")
+        .bind(period.id).bind(&f.source).bind(&f.kind).bind(f.day.filter(|_| f.kind == "interim"))
+        .execute(&mut *tx).await?;
+    sqlx::query("insert into energy_reading (period_id, source, kind, day, value, entered_by, entered_at) values ($1, $2, $3, $4, $5, $6, $7)")
+        .bind(period.id).bind(&f.source).bind(&f.kind).bind(f.day.filter(|_| f.kind == "interim")).bind(f.value).bind(&user).bind((c.app.now)())
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    done()
+}
+
+async fn delete_energy_reading(State(c): State<Context>, Path(id): Path<i32>) -> Done {
+    let mut tx = c.app.pool.begin().await?;
+    let period = db::lock_period(&mut tx).await?;
+    let result = sqlx::query("delete from energy_reading where id = $1 and period_id = $2 and not carried")
+        .bind(id).bind(period.id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    changed(result)
+}
+
+#[derive(Deserialize)]
+struct PriceForm {
+    from_on: NaiveDate,
+    /// Per kWh.
+    price: Decimal,
+}
+
+/// Price of the meters read by hand. Billed periods keep theirs.
+async fn set_price(State(c): State<Context>, Json(f): Json<PriceForm>) -> Done {
+    if f.price < Decimal::ZERO || f.price > Decimal::TEN {
+        return Err(invalid("Unplausibler Strompreis, bitte in € pro kWh eintragen."));
+    }
+    let mut tx = c.app.pool.begin().await?;
+    if db::settings(&mut tx).await?.entities.auto_price() {
+        return Err(invalid("Der Strompreis kommt aus Home Assistant und wird automatisch gepflegt."));
+    }
+    let period = db::lock_period(&mut tx).await?;
+    if f.from_on > period.start_on && calc::price_at(&db::prices(&mut tx).await?, period.start_on).is_none() {
+        return Err(invalid(format!("Der erste Preis muss spätestens ab {} gelten.", period.start_on.format("%d.%m.%Y"))));
+    }
+    sqlx::query("insert into energy_price values ($1, $2) on conflict (from_on) do update set price = excluded.price")
+        .bind(f.from_on.max(period.start_on)).bind(f.price)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    done()
+}
+
+async fn delete_price(State(c): State<Context>, Path(from): Path<NaiveDate>) -> Done {
+    let mut tx = c.app.pool.begin().await?;
+    if db::settings(&mut tx).await?.entities.auto_price() {
+        return Err(invalid("Der Strompreis kommt aus Home Assistant und wird automatisch gepflegt."));
+    }
+    let period = db::lock_period(&mut tx).await?;
+    if from < period.start_on {
+        return Err(conflict("Dieser Preis gehört zu einer erstellten Abrechnung."));
+    }
+    let result = sqlx::query("delete from energy_price where from_on = $1").bind(from).execute(&mut *tx).await?;
+    tx.commit().await?;
+    changed(result)
+}
+
+#[derive(Deserialize)]
+struct CorrectionForm {
+    /// Bill line to adjust: heating, hot_water, household, water, or fixed:<uuid>.
+    target: String,
+    /// Only electricity corrections carry kWh; zero otherwise.
+    #[serde(default)]
     kwh: Decimal,
     cost: Decimal,
     note: String,
@@ -216,8 +443,12 @@ struct CorrectionForm {
 async fn add_correction(State(c): State<Context>, Json(f): Json<CorrectionForm>) -> Done {
     let mut tx = c.app.pool.begin().await?;
     let period = db::lock_period(&mut tx).await?;
-    sqlx::query("insert into correction (period_id, source, kwh, cost, note) values ($1, $2, $3, $4, $5)")
-        .bind(period.id).bind(f.source).bind(f.kwh).bind(f.cost).bind(text(&f.note, "den Grund")?)
+    let fixed: Vec<String> = db::costs(&mut tx, period.id).await?.iter().map(|c| format!("fixed:{}", c.uid)).collect();
+    if !matches!(f.target.as_str(), "heating" | "hot_water" | "household" | "water") && !fixed.contains(&f.target) {
+        return Err(invalid("Unbekannte Kostenart für die Korrektur."));
+    }
+    sqlx::query("insert into correction (period_id, target, kwh, cost, note) values ($1, $2, $3, $4, $5)")
+        .bind(period.id).bind(&f.target).bind(f.kwh).bind(f.cost).bind(text(&f.note, "den Grund")?)
         .execute(&mut *tx).await?;
     tx.commit().await?;
     done()
@@ -353,18 +584,26 @@ struct MeterForm {
     name: String,
     digits: i32,
     decimals: i32,
+    /// Sub-meters: the main meter this one belongs to (null to unassign).
+    #[serde(default)]
+    main_id: Option<i32>,
 }
 
 async fn add_meter(State(c): State<Context>, Path(room): Path<i32>, Json(f): Json<MeterForm>) -> Done {
-    let id: i32 = sqlx::query_scalar("insert into meter (room_id, water, digits, decimals, name) values ($1, $2, $3, $4, $5) returning id")
-        .bind(room).bind(f.water).bind(f.digits).bind(f.decimals).bind(short(&f.name)?)
+    // no main meter picked but only one exists: that one
+    let id: i32 = sqlx::query_scalar(
+        "insert into meter (room_id, water, digits, decimals, name, main_id)
+         values ($1, $2, $3, $4, $5, coalesce($6, (select min(id) from meter where main and not hidden having count(*) = 1)))
+         returning id",
+    )
+        .bind(room).bind(f.water).bind(f.digits).bind(f.decimals).bind(short(&f.name)?).bind(f.main_id)
         .fetch_one(&c.app.pool).await?;
     Ok(Json(json!({ "id": id })))
 }
 
 async fn edit_meter(State(c): State<Context>, Path(id): Path<i32>, Json(f): Json<MeterForm>) -> Done {
-    changed(sqlx::query("update meter set digits = $2, decimals = $3, name = $4 where id = $1 and not hidden")
-        .bind(id).bind(f.digits).bind(f.decimals).bind(short(&f.name)?)
+    changed(sqlx::query("update meter set digits = $2, decimals = $3, name = $4, main_id = $5 where id = $1 and not hidden")
+        .bind(id).bind(f.digits).bind(f.decimals).bind(short(&f.name)?).bind(f.main_id)
         .execute(&c.app.pool).await?)
 }
 
@@ -440,6 +679,43 @@ async fn set_entities(State(c): State<Context>, Json(form): Json<Entities>) -> D
 }
 
 #[derive(Deserialize)]
+struct SplitForm {
+    pump_split: calc::Split,
+}
+
+fn valid_split(s: &calc::Split) -> Result<()> {
+    if s.total_units <= Decimal::ZERO || s.tenant_units < Decimal::ZERO || s.tenant_units > s.total_units {
+        return Err(invalid("Ungültiger Verteilerschlüssel."));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ResetForm {
+    confirm: String,
+}
+
+/// Danger zone: archive everything and reset the system to empty. Irreversible.
+async fn danger_reset(State(c): State<Context>, Json(f): Json<ResetForm>) -> Done {
+    crate::danger::start(&c.app, &f.confirm).await?;
+    done()
+}
+
+async fn danger_progress(State(c): State<Context>) -> Result<Json<crate::Progress>> {
+    Ok(Json(c.app.reset.lock().await.clone()))
+}
+
+/// How the heat-pump rest is shared with the tenant.
+async fn set_splits(State(c): State<Context>, Json(f): Json<SplitForm>) -> Done {
+    valid_split(&f.pump_split)?;
+    sqlx::query(
+        "insert into settings (data) values (jsonb_build_object('pump_split', $1::jsonb))
+         on conflict (id) do update set data = settings.data || excluded.data",
+    ).bind(Sql(f.pump_split)).execute(&c.app.pool).await?;
+    done()
+}
+
+#[derive(Deserialize)]
 struct Resolve {
     kwh: Decimal,
 }
@@ -455,7 +731,8 @@ async fn draft(State(c): State<Context>, Query(q): Query<billing::Request>) -> R
     let mut db = c.app.pool.acquire().await?;
     let period = db::period(&mut db).await?.ok_or_else(not_found)?;
     let p = billing::prepare(&c.app, &mut db, &period, &q, true).await?;
-    Ok(download("application/pdf", "Entwurf.pdf", p.pdf))
+    let name = format!("{}_Entwurf.pdf", billing::folder(&period));
+    Ok(download("application/pdf", &name, p.pdf))
 }
 
 async fn create_bill(State(c): State<Context>, User(user): User, Json(q): Json<billing::Request>) -> Done {

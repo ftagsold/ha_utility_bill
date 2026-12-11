@@ -26,6 +26,7 @@ export const style = css`
   * { box-sizing: border-box; }
   h1 { font-size: 24px; line-height: 1.2; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   h2 { font-size: 16px; font-weight: 500; margin: 0; }
+  h3 { font-size: 14px; font-weight: 500; margin: 0; }
   p { margin: 0; }
   .wrap { width: 100%; max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
   .card { background: var(--card); border-radius: var(--radius); padding: 20px; box-shadow: var(--ha-card-box-shadow, 0 1px 3px rgba(0, 0, 0, 0.08)); display: flex; flex-direction: column; gap: 14px; min-width: 0; }
@@ -50,6 +51,12 @@ export const style = css`
   button { font: inherit; color: inherit; }
   .tabs button { flex: 1; min-height: 44px; padding: 0 14px; border: 0; border-radius: 12px; background: none; color: var(--muted); font-weight: 500; font-size: 14px; white-space: nowrap; cursor: pointer; }
   .tabs button:is([aria-selected="true"], [aria-pressed="true"]) { background: var(--tint); color: var(--accent); }
+  .seg { display: inline-flex; align-self: flex-start; gap: 2px; padding: 3px; border-radius: 12px; background: var(--line); max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .seg button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 9px; background: none; color: var(--muted); font: inherit; font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { min-height: 32px; padding: 0 12px; border: 0; border-radius: 16px; background: var(--line); color: var(--ink); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+  .chip[aria-pressed="true"] { background: var(--card); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .seg button[aria-pressed="true"] { background: var(--card); color: var(--accent); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
   .btn { min-height: 48px; border: 0; border-radius: 14px; padding: 0 20px; font-weight: 500; background: var(--accent); color: var(--on); display: inline-flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; white-space: nowrap; }
   .btn.quiet { background: var(--soft); color: var(--ink); }
   .btn.sm { min-height: 44px; padding: 0 14px; font-size: 14px; }
@@ -80,9 +87,31 @@ export const style = css`
   .grid2 > * { flex: 1 1 min(400px, 100%); }
   .grid3 > * { flex: 1 1 min(220px, 100%); }
   .stack > :last-child { flex: 1; }
+  /* the kWh list grows so the "Zwischenstand" button lines up at the bottom across neighbours */
+  .meter-card > :last-child { flex: 0; }
+  .meter-card > .list { flex: 1; }
   /* what a taller neighbour leaves over goes into the rows */
   .card > .list { flex: 1; }
   .card > .list > * { flex: 1 0 auto; }
+  /* costs as a table that folds into cards on small screens */
+  .costs { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.4fr) minmax(0, 0.9fr) minmax(0, 0.9fr) auto; column-gap: 16px; }
+  .costs > .line { display: contents; }
+  .costs .cell { padding: 14px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+  .costs .cell.r { align-items: flex-end; text-align: right; }
+  .costs .cell.actions { flex-direction: row; align-items: center; justify-content: flex-end; gap: 8px; }
+  .costs .heading .cell { border-top: 0; padding-top: 0; padding-bottom: 8px; font-size: 13px; color: var(--muted); }
+  .costs .history { grid-column: 1 / -1; padding: 0 0 12px; }
+  .costs .history summary { cursor: pointer; width: max-content; padding: 2px 0 10px; }
+  .accent { color: var(--accent); }
+  @media (max-width: 760px) {
+    .costs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .costs .heading { display: none; }
+    .costs .cell:nth-child(n + 3) { border-top: 0; padding-top: 0; }
+    .costs .cell.actions { grid-column: 1 / -1; justify-content: flex-start; }
+  }
+  /* histories: rows keep their height, long ones scroll inside the card */
+  .list.capped { flex: 0 1 auto; max-height: 300px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+  .card > .list.capped > *, .list.capped > * { flex: none; }
   /* long lists in two columns */
   .list.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); column-gap: 40px; }
   .list.two > * { padding: 14px 0; border-top: 1px solid var(--line); }
